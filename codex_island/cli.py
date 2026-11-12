@@ -385,7 +385,12 @@ async def _run(
         recorder.rule(f"resumed thread {session.thread_id}")
     # The tap runs on the SDK's stderr thread; lines wait here until the main loop prints them.
     stderr_lines: queue.SimpleQueue[str] = queue.SimpleQueue()
-    codex, thread = await session.open(on_stderr=stderr_lines.put if show_stderr else None)
+    # Likewise notifications sent outside turns (MCP server start-up, ...); the session logs them.
+    thread_events: queue.SimpleQueue[Notification] = queue.SimpleQueue()
+    codex, thread = await session.open(
+        on_stderr=stderr_lines.put if show_stderr else None,
+        on_notification=thread_events.put,
+    )
     if splash:
         # Older app-servers send no serverInfo; the SDK then reconstructs it from the userAgent
         # string, leaving platform/terminal noise after the version number - keep the first token.
@@ -402,14 +407,19 @@ async def _run(
     active: dict[str, Any] = {}
     loop = asyncio.get_running_loop()
 
-    def drain_stderr() -> None:
+    def drain_background() -> None:  # stderr lines and out-of-turn notifications
         while True:
             try:
                 recorder.stderr(stderr_lines.get_nowait())
             except queue.Empty:
+                break
+        while True:
+            try:
+                recorder.emit(thread_events.get_nowait(), logged=True)
+            except queue.Empty:
                 return
 
-    drain_stderr()
+    drain_background()
 
     def on_sigint() -> None:  # Ctrl-C: interrupt the running turn; at the prompt it ends the session
         handle = active.get("turn")
@@ -426,12 +436,12 @@ async def _run(
         try:
             async for notification in handle.notifications():
                 recorder.emit(notification)
-                drain_stderr()
+                drain_background()
         except TurnTimeout as error:
             recorder.note(str(error))
         finally:
             active.pop("turn", None)
-            drain_stderr()
+            drain_background()
 
     try:
         if prompt is not None:
@@ -464,10 +474,10 @@ async def _run(
                     await turn(line, pending)
                     pending = []
     finally:
-        drain_stderr()
+        drain_background()
         recorder.close()
         await codex.close()
-        session.close_stderr_log()
+        session.close_logs()
 
 
 def _prompt_text(console: Console) -> str:
@@ -567,10 +577,12 @@ class Recorder:
         self._print(Rule(title, style="magenta"))
 
     # -- the one entry point ----------------------------------------------------------------
-    def emit(self, n: Notification) -> None:
+    def emit(self, n: Notification, *, logged: bool = False) -> None:
+        """Record and render ``n``; ``logged`` if it is already in ``events.jsonl``."""
         record = {"method": n.method, "payload": jsonable(n.payload)}
-        self._events.write(json.dumps(record, default=str) + "\n")
-        self._events.flush()
+        if not logged:
+            self._events.write(json.dumps(record, default=str) + "\n")
+            self._events.flush()
         if self._json_out:
             sys.stdout.write(json.dumps(record, default=str) + "\n")
             sys.stdout.flush()
@@ -630,8 +642,14 @@ class Recorder:
             self.note(f"{getattr(p, 'summary', 'config warning')}: {getattr(p, 'details', '') or ''}")
         elif method == "mcpServer/startupStatus/updated":
             status = getattr(p, "status", None)
+            text = f"MCP server {getattr(p, 'name', '?')}: {_val(status)}"
+            reason = getattr(getattr(p, "failure_reason", None), "root", None)
             if getattr(p, "error", None) or status is McpServerStartupState.failed:
-                self.note(f"MCP server {getattr(p, 'name', '?')}: {_val(status)} {getattr(p, 'error', '') or ''}")
+                error = getattr(p, "error", None)
+                self.note(" ".join(filter(None, [text, error, f"({reason})" if reason else ""])))
+            else:
+                self._end_line()
+                self._print(Text(text, style="dim"))
 
     def _render_item(self, item: Any, *, completed: bool) -> None:
         kind = getattr(item, "type", None)

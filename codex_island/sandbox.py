@@ -41,6 +41,7 @@ from openai_codex.api import AsyncThread
 from openai_codex.types import ReasoningEffort, ReasoningSummary, SandboxMode
 
 from . import __version__
+from .notifications import EVENTS_LOG, NotificationLog, watch_notifications
 from .outer_sandbox import outer_sandbox_engine
 from .skills import SkillSpec, install_skills, resolve_skills
 from .stderr import STDERR_LOG, StderrLog, tap_stderr
@@ -146,6 +147,8 @@ class Session:
     venv_real: Path | None = None  # resolved mount_venv; set by materialize()
     venv_roots: list[Path] = field(default_factory=list)  # ro mounts needed to exec its python
     stderr_log: StderrLog | None = None  # logs/app-server.stderr.log; set by open()
+    #: logs/events.jsonl, for the notifications codex sends outside turns; set by open()
+    notification_log: NotificationLog | None = None
     sandbox_mode: SandboxMode | None = None  # codex's sandbox mode in effect; set by open()
     outer_sandbox: str | None = None  # the outer sandbox engine found by open(), if any
     #: The codex-island command line that created the session (set by the CLI); None when
@@ -336,7 +339,11 @@ class Session:
         return self
 
     async def open(
-        self, env: dict[str, str] | None = None, *, on_stderr: Callable[[str], None] | None = None
+        self,
+        env: dict[str, str] | None = None,
+        *,
+        on_stderr: Callable[[str], None] | None = None,
+        on_notification: Callable[[Any], None] | None = None,
     ) -> tuple[AsyncCodex, AsyncThread]:
         """Start the app-server (sandboxed by the binary itself) and one thread in the workspace.
 
@@ -351,7 +358,14 @@ class Session:
 
         Everything the app-server writes to stderr is appended to
         ``logs/app-server.stderr.log``. ``on_stderr`` also receives each line, on a background
-        thread (see ``stderr.tap_stderr``). Call ``close_stderr_log`` after closing codex.
+        thread (see ``stderr.tap_stderr``).
+
+        Notifications codex sends outside any turn, such as each MCP server's start-up
+        status, are appended to ``logs/events.jsonl`` and passed to ``on_notification``,
+        also on a background thread (see ``notifications.watch_notifications``). A turn's
+        own notifications come from its stream (see ``turn.Turn``).
+
+        Call ``close_logs`` after closing codex.
         """
         if not (env or {}).get(self.spec.api_key_env) and not os.environ.get(self.spec.api_key_env):
             raise RuntimeError(f"model API key missing: export {self.spec.api_key_env}")
@@ -361,8 +375,9 @@ class Session:
         await codex.__aenter__()
         # From here on, any failure must stop the app-server and close the log.
         try:
-            self.close_stderr_log()  # an earlier open()'s log, if any
+            self.close_logs()  # an earlier open()'s logs, if any
             stderr_log = self.stderr_log = StderrLog(self.logs / STDERR_LOG)
+            notification_log = self.notification_log = NotificationLog(self.logs / EVENTS_LOG)
 
             def on_line(line: str) -> None:
                 try:
@@ -372,6 +387,15 @@ class Session:
                         on_stderr(line)
 
             tap_stderr(codex, on_line)
+
+            def on_event(notification: Any) -> None:
+                try:
+                    notification_log(notification)
+                finally:  # the caller still sees it if the file write fails
+                    if on_notification is not None:
+                        on_notification(notification)
+
+            watch_notifications(codex, on_event)  # before the thread starts its MCP servers
             if self.resuming:
                 assert self.thread_id is not None
                 # No model, provider, instructions or config overrides: codex takes them
@@ -395,7 +419,7 @@ class Session:
             self._record_launch(codex)
         except BaseException:
             await codex.close()
-            self.close_stderr_log()
+            self.close_logs()
             raise
         return codex, thread
 
@@ -532,8 +556,15 @@ class Session:
         if self.stderr_log is not None:
             self.stderr_log.close()
 
-    def destroy(self) -> None:
+    def close_logs(self) -> None:
+        """Close the logs ``open()`` writes from background threads: the app-server's
+        stderr and the notifications sent outside turns. Later arrivals are dropped."""
         self.close_stderr_log()
+        if self.notification_log is not None:
+            self.notification_log.close()
+
+    def destroy(self) -> None:
+        self.close_logs()
         shutil.rmtree(self.root, ignore_errors=True)
 
 

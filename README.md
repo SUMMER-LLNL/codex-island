@@ -56,7 +56,8 @@ Defaults match `~/.codex/config.toml`, override with flags: `--base-url`,
   codex_home/config.toml  CODEX_HOME; rollouts and sqlite land here too
   workspace/              the thread's cwd, the agent's project folder
   home/  tmp/             HOME and TMPDIR of the agent's shell commands
-  logs/events.jsonl       every app-server notification (method + payload)
+  logs/events.jsonl       every app-server notification (method + payload), including those sent outside
+                          turns, such as each MCP server's start-up status
   logs/transcript.log     the rendered transcript, same as the terminal
   logs/app-server.stderr.log  everything the app-server writes to stderr (`-v stderr` also shows it)
   logs/session.json       the codex-island command line (CLI runs), codex command and
