@@ -360,6 +360,14 @@ def test_allow_ips_are_written_as_the_network_block(tmp_path):
     created.destroy()
 
 
+def test_tmp_is_a_tmpfs_mount_not_a_writable_dir(session):
+    paths = sandbox_policy(session)["mounts"]["paths"]
+
+    assert paths[-1] == f"tmpfs:{session.tmp}"
+    assert f"rw:{session.tmp}" not in paths
+    assert session.tmp.is_dir()  # the mount point, and TMPDIR outside the outer sandbox
+
+
 def test_no_allow_ips_means_no_network_block(session):
     """Sessions without hosts keep exactly the policy they had before."""
     assert set(sandbox_policy(session)) == {"mounts"}

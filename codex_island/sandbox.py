@@ -7,7 +7,7 @@ This is the entire isolation story. A session is a directory::
       codex_home/           CODEX_HOME: config.toml, rollouts, sqlite (never inside the workspace)
       workspace/            the agent's cwd; the only project folder it should write
         .agents/skills/     installed SKILL.md packages, discovered by codex by name + description
-      home/  tmp/           HOME and TMPDIR for the agent's shell commands
+      home/  tmp/           HOME and TMPDIR for the agent's shell commands (tmp/ is a tmpfs mount)
       logs/                 harness-owned event logs; the sandbox must not grant these
 
 The codex process is started with cwd=<root> so the binary finds ``sandbox-config.yaml``,
@@ -261,10 +261,11 @@ class Session:
         return ":".join(dict.fromkeys([*venv, *outer, *_SYSTEM_PATH]))
 
     def sandbox_yaml(self) -> dict[str, Any]:
-        """The outer sandbox policy: ``mounts.paths`` entries prefixed ``ro:`` or ``rw:``, and
-        ``network.allow_ips`` when the spec lists hosts.
+        """The outer sandbox policy: ``mounts.paths`` entries prefixed ``ro:``, ``rw:`` or ``tmpfs:``,
+        and ``network.allow_ips`` when the spec lists hosts.
 
-        Only what is listed is visible. The session root itself, ``logs/`` and this yaml are
+        Only what is listed is visible. ``tmp/`` is a fresh tmpfs at every launch, so scratch
+        files never reach the session tree. The session root itself, ``logs/`` and this yaml are
         deliberately absent, so the agent can neither read the harness logs nor rewrite its policy.
         """
         s = self.spec
@@ -275,11 +276,14 @@ class Session:
             self.codex_home,
             self.workspace,
             self.home,
-            self.tmp,
             *(p.resolve() for p in s.write_roots),
         ]
         policy: dict[str, Any] = {
-            "mounts": {"paths": [f"ro:{p}" for p in dict.fromkeys(ro)] + [f"rw:{p}" for p in dict.fromkeys(rw)]}
+            "mounts": {
+                "paths": [f"ro:{p}" for p in dict.fromkeys(ro)]
+                + [f"rw:{p}" for p in dict.fromkeys(rw)]
+                + [f"tmpfs:{self.tmp}"]
+            }
         }
         if s.allow_ips:  # absent otherwise, so a session without hosts is unchanged
             policy["network"] = {"allow_ips": list(dict.fromkeys(s.allow_ips))}
