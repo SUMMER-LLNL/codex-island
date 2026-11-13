@@ -102,6 +102,21 @@ variable sandbox wrappers set (e.g. `blackhole`), read from the launched process
 cannot be read (no `/proc`, as on macOS) codex keeps `workspace-write`. Pass `--codex-sandbox read-only`,
 `workspace-write` or `danger-full-access` to force a mode.
 
+### Venv mounts for your own sandboxes
+
+`codex-island venv-mounts` prints the same read-only mounts `--mount-venv` grants, for sandboxing other
+programs with blackhole: each venv, its interpreter's symlink targets and base prefix, and the source
+directories of its editable installs. Several venvs are combined into one list, without duplicates.
+
+```bash
+codex-island venv-mounts ~/.venvs/server ~/.venvs/tools > venv-mounts.yaml    # mounts.paths: [ro:...]
+blackhole --config venv-mounts.yaml --config my-policy.yaml -- ~/.venvs/server/bin/python app.py
+codex-island venv-mounts --format paths ~/.venvs/server                       # one directory per line
+```
+
+Blackhole merges `--config` files, so the generated mounts can sit next to a hand-written policy. Run
+the venv's `bin/python` directly inside the sandbox; activating the venv is not needed.
+
 ## Resuming
 
 In a shell:

@@ -45,7 +45,7 @@ from .notifications import EVENTS_LOG, NotificationLog, watch_notifications
 from .outer_sandbox import outer_sandbox_engine
 from .skills import SkillSpec, install_skills, resolve_skills
 from .stderr import STDERR_LOG, StderrLog, tap_stderr
-from .venv import editable_source_roots, interpreter_read_roots, venv_interpreter_roots
+from .venv import venv_read_roots
 
 log = logging.getLogger(__name__)
 
@@ -317,12 +317,7 @@ class Session:
             )
         self.skills = resolve_skills(self.spec.skills, user=self.spec.user_skills, project=self.spec.project_skills)
         if self.spec.mount_venv is not None:  # a bad venv fails here, before anything is created
-            self.venv_real, _base_prefix = venv_interpreter_roots(self.spec.mount_venv)
-            self.venv_roots = interpreter_read_roots(self.spec.mount_venv)  # includes the base prefix
-            # Editable installs keep their code in the checkout, outside the venv.
-            self.venv_roots += [
-                root for root in editable_source_roots(self.spec.mount_venv) if root not in self.venv_roots
-            ]
+            self.venv_real, *self.venv_roots = venv_read_roots(self.spec.mount_venv)
         self.root.mkdir(parents=True, exist_ok=False)
         os.chmod(self.root, 0o700)
         for d in (self.codex_home, self.workspace, self.home, self.tmp, self.logs):

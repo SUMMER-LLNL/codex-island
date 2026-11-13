@@ -12,6 +12,7 @@ import os
 import queue
 import shlex
 import signal
+import subprocess
 import sys
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -40,6 +41,7 @@ from .sandbox import (
 )
 from .skills import SkillError
 from .turn import Turn, TurnTimeout, jsonable
+from .venv import venvs_read_roots
 
 app = App(name="codex-island", help="A multi-tenant harness for parallel, sandboxed Codex sessions.")
 
@@ -727,6 +729,30 @@ class Recorder:
             )
         elif kind == "webSearch":
             self.note(f"web search attempted: {getattr(item, 'query', '')}")
+
+
+@app.command(name="venv-mounts")
+def venv_mounts(
+    venv: Annotated[list[Path], Parameter(help="Python venvs to mount (several are combined)")],
+    /,
+    *,
+    format: Annotated[
+        Literal["yaml", "paths"],
+        Parameter(help='"yaml": a blackhole config with the mounts; "paths": one directory per line'),
+    ] = "yaml",
+) -> None:
+    """Print the read-only mounts a sandbox needs to run python from VENV, as --mount-venv grants
+    them: each venv, its interpreter (symlink targets and base prefix) and its editable installs."""
+    try:
+        roots = venvs_read_roots(venv)
+    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"not a usable venv: {exc}") from exc
+    if format == "paths":
+        print("\n".join(str(root) for root in roots))
+    else:
+        import yaml
+
+        print(yaml.safe_dump({"mounts": {"paths": [f"ro:{root}" for root in roots]}}, sort_keys=False), end="")
 
 
 def cli() -> None:

@@ -1,4 +1,4 @@
-"""editable_source_roots: code of `pip install -e` packages lives outside the venv."""
+"""Venv mounts: what a sandbox must read to run a venv's python, editable installs included."""
 
 import sys
 from pathlib import Path
@@ -72,3 +72,101 @@ def test_duplicates_are_collapsed(tmp_path):
 
 def test_a_venv_without_editables_gives_nothing(tmp_path):
     assert editable_source_roots(make_venv(tmp_path)) == []
+
+
+# ----------------------------------------------------------------------
+# venv_read_roots / venvs_read_roots / `codex-island venv-mounts`: real venvs
+# ----------------------------------------------------------------------
+
+import subprocess
+
+import pytest
+import yaml
+
+from codex_island.venv import interpreter_read_roots, venv_read_roots, venvs_read_roots
+
+
+@pytest.fixture(scope="module")
+def real_venv(tmp_path_factory):
+    """A real venv of the running Python, with one editable source directory."""
+    root = tmp_path_factory.mktemp("venvs")
+    venv = root / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    pkg = root / "checkout" / "example_pkg"
+    pkg.mkdir(parents=True)
+    (site(venv) / "_editable_impl_example_pkg.pth").write_text(f"{pkg}\n")
+    return venv, pkg
+
+
+def test_the_venv_comes_first_then_its_interpreter_and_editables(real_venv):
+    venv, pkg = real_venv
+
+    roots = venv_read_roots(venv)
+
+    assert roots[0] == venv.resolve()
+    assert roots[1:-1] == interpreter_read_roots(venv)  # interpreter and base prefix
+    assert roots[-1] == pkg.resolve()
+    assert len(roots) == len(set(roots))
+
+
+def test_several_venvs_are_combined_without_duplicates(real_venv, tmp_path):
+    venv, _ = real_venv
+    other = tmp_path / "other"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(other)], check=True)
+
+    roots = venvs_read_roots([venv, other])
+
+    assert roots[: len(venv_read_roots(venv))] == venv_read_roots(venv)
+    assert other.resolve() in roots
+    assert len(roots) == len(set(roots))  # the shared interpreter roots once
+
+
+def test_mount_venv_grants_exactly_these_roots(real_venv, tmp_path):
+    from codex_island.sandbox import SessionSpec, new_session
+
+    venv, _ = real_venv
+    spec = SessionSpec(
+        codex_bin=Path("/bin/true"),
+        sessions_dir=tmp_path,
+        base_url="https://models.example/v1",
+        model="test-model",
+        api_key_env="CODEX_ISLAND_TEST_KEY",
+        mount_venv=venv,
+    )
+    session = new_session(spec)
+
+    mounts = yaml.safe_load(session.sandbox_config.read_text())["mounts"]["paths"]
+    assert [f"ro:{root}" for root in venv_read_roots(venv)] == [m for m in mounts if m.startswith("ro:")][1:]
+    session.destroy()
+
+
+def run_cli(*args):
+    from codex_island import cli
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.app(list(args))
+    return exit_info.value.code
+
+
+def test_the_cli_prints_a_blackhole_config(real_venv, capsys):
+    venv, _ = real_venv
+
+    assert run_cli("venv-mounts", str(venv)) in (0, None)
+
+    config = yaml.safe_load(capsys.readouterr().out)
+    assert config == {"mounts": {"paths": [f"ro:{root}" for root in venv_read_roots(venv)]}}
+
+
+def test_the_cli_prints_plain_paths(real_venv, capsys):
+    venv, _ = real_venv
+
+    assert run_cli("venv-mounts", "--format", "paths", str(venv)) in (0, None)
+
+    assert capsys.readouterr().out.splitlines() == [str(root) for root in venv_read_roots(venv)]
+
+
+def test_the_cli_explains_a_path_that_is_not_a_venv(tmp_path):
+    from codex_island import cli
+
+    with pytest.raises(SystemExit, match="not a usable venv"):
+        cli.app(["venv-mounts", str(tmp_path)])
