@@ -1,0 +1,132 @@
+# codex-island
+
+A multi-tenant harness for parallel, sandboxed Codex sessions.
+
+Each **island** is an isolated Codex session with its own workspace, home, 
+temporary directory, a potential virtual environment, and logs. 
+Sessions receive their own credentials and sandbox policy, so you can
+serve multiple users while keeping their environments separate.
+
+The core is two files:
+
+- [`codex_island/sandbox.py`](codex_island/sandbox.py): creates the session tree, writes codex's `config.toml` and the
+  `sandbox-config.yaml` the pre-sandboxed codex binary reads from its cwd, and opens one SDK thread.
+- [`codex_island/cli.py`](codex_island/cli.py): a codex-shaped CLI (`codex-island "prompt"` / interactive / `--json`) that
+  renders the stream and appends every notification to `logs/events.jsonl`.
+
+## Install
+
+Requires Python 3.12 or newer. Install from PyPI after the release is published:
+
+```bash
+pip install codex-island
+```
+
+For a development checkout:
+
+```bash
+uv sync --group dev
+```
+
+This installs the `codex-island` command; Python imports use `codex_island`.
+Activate `.venv` or use `uv run codex-island` when working from a checkout.
+
+## Run
+
+```bash
+codex-island --codex-bin /path/to/sandboxed/codex "Summarize the CSV files in the workspace"
+codex-island --codex-bin ... --mount-venv ~/.venvs/analysis    # mount a python venv read-only, first on the agent's PATH
+codex-island --codex-bin ... --allow-read ~/data               # extra read-only roots (datasets, reference files, ...)
+codex-island --codex-bin ... --allow-ip tools.example          # a host the outer sandbox may reach (repeatable)
+codex-island --codex-bin ...                                  # interactive: Ctrl-C interrupts a turn, /quit exits
+codex-island --codex-bin ... --json "prompt" > events.jsonl    # raw notifications on stdout, like `codex exec --json`
+codex-island --dry-run                                        # print the generated config.toml and sandbox-config.yaml
+codex-island --resume last "now plot it"                      # continue the latest session (or --resume sess_<id>)
+```
+
+Defaults match `~/.codex/config.toml`, override with flags: `--base-url`,
+`--api-key-env`, `--query-param k=v`, `-m/--model`, `--effort`. Anything else in `config.toml` can be set with
+`-c key=value` exactly like `codex -c` (TOML values), e.g. `-c 'mcp_servers.sim.command="sim-mcp"'`.
+
+## What an island looks like
+
+```
+.sessions/sess_<id>/
+  sandbox-config.yaml     read by the codex wrapper (process cwd is this directory)
+  codex_home/config.toml  CODEX_HOME; rollouts and sqlite land here too
+  workspace/              the thread's cwd, the agent's project folder
+  home/  tmp/             HOME and TMPDIR of the agent's shell commands
+  logs/events.jsonl       every app-server notification (method + payload)
+  logs/transcript.log     the rendered transcript, same as the terminal
+  logs/app-server.stderr.log  everything the app-server writes to stderr (`-v stderr` also shows it)
+  logs/session.json       the codex-island command line (CLI runs), codex command and
+                          version, model, and the sandbox mode in effect (also written into config.toml);
+                          the codex thread id, the session spec, sha256 digests of the binary,
+                          sandbox-config.yaml and config.toml, and one `resumes` entry per resume
+  logs/input_history      the prompts typed in interactive mode, for Up/Down recall (never in $HOME)
+```
+
+The generated policy mounts `codex_home`, `workspace`, `home` and `tmp` read-write, the codex binary's directory
+plus every `--allow-read` root read-only:
+
+```yaml
+mounts:
+  paths:
+    - "ro:/opt/codex/bin"
+    - "rw:/.../sess_<id>/codex_home"
+    - "rw:/.../sess_<id>/workspace"
+    - "rw:/.../sess_<id>/home"
+    - "rw:/.../sess_<id>/tmp"
+```
+
+Each `--allow-ip` (`SessionSpec.allow_ips`) adds a host name or IP address to a
+`network.allow_ips` block:
+
+```yaml
+network:
+  allow_ips:
+    - "tunnel.example"
+    - "192.0.2.10"
+```
+
+Pass `--sandbox-config FILE` to use a hand-written yaml verbatim.
+
+The session root, `logs/` and the yaml itself are not mounted, so the agent cannot read the harness logs or
+rewrite its own policy.
+
+Codex's own sandbox (bubblewrap on Linux, Seatbelt on macOS) is chosen at launch (`--codex-sandbox auto`, the
+default). When codex runs inside an outer sandbox, `danger-full-access` is used: the outer sandbox already
+confines the whole process. Otherwise `workspace-write` is used. An outer sandbox is detected from the `SANDBOX_ENGINE`
+variable sandbox wrappers set (e.g. `blackhole`), read from the launched process's environment; where that
+cannot be read (no `/proc`, as on macOS) codex keeps `workspace-write`. Pass `--codex-sandbox read-only`,
+`workspace-write` or `danger-full-access` to force a mode.
+
+## Resuming
+
+In a shell:
+
+```bash
+codex-island --resume sess_<id> "follow-up prompt"   # or --resume last; omit the prompt for interactive
+```
+
+When a session exits, the CLI prints the command that resumes it, as `claude` and `codex` do, e.g.,
+`To continue this session, run codex-island --resume sess_<id>`. A non-default `--sessions-dir` is included as
+given, so run the command from the same directory as the session.
+
+In Python:
+
+```python
+from codex_island.sandbox import load_session
+
+session = load_session(Path(".sessions"), "last")  # or a sess_<id>
+codex, thread = await session.open(env={...})  # resumes session.thread_id
+```
+
+## License
+
+Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+Produced at the Lawrence Livermore National Laboratory.
+
+SPDX-License-Identifier: Apache-2.0
+
+LLNL-CODE-2021559
