@@ -55,7 +55,7 @@ Defaults match `~/.codex/config.toml`, override with flags: `--base-url`,
   sandbox-config.yaml     read by the codex wrapper (process cwd is this directory)
   codex_home/config.toml  CODEX_HOME; rollouts and sqlite land here too
   workspace/              the thread's cwd, the agent's project folder
-  home/  tmp/             HOME and TMPDIR of the agent's shell commands
+  home/  tmp/             HOME and TMPDIR of the agent's shell commands (tmp/ is a tmpfs mount)
   logs/events.jsonl       every app-server notification (method + payload), including those sent outside
                           turns, such as each MCP server's start-up status
   logs/transcript.log     the rendered transcript, same as the terminal
@@ -67,8 +67,8 @@ Defaults match `~/.codex/config.toml`, override with flags: `--base-url`,
   logs/input_history      the prompts typed in interactive mode, for Up/Down recall (never in $HOME)
 ```
 
-The generated policy mounts `codex_home`, `workspace`, `home` and `tmp` read-write, the codex binary's directory
-plus every `--allow-read` root read-only:
+The generated policy mounts `codex_home`, `workspace` and `home` read-write, the codex binary's directory
+plus every `--allow-read` root read-only, and a fresh tmpfs over `tmp`:
 
 ```yaml
 mounts:
@@ -77,8 +77,11 @@ mounts:
     - "rw:/.../sess_<id>/codex_home"
     - "rw:/.../sess_<id>/workspace"
     - "rw:/.../sess_<id>/home"
-    - "rw:/.../sess_<id>/tmp"
+    - "tmpfs:/.../sess_<id>/tmp"
 ```
+
+The tmpfs is empty at every launch and lives in memory: scratch files never reach the session tree and do
+not survive a resume. Without the outer sandbox the yaml is not read, and `tmp/` is an ordinary directory.
 
 Each `--allow-ip` (`SessionSpec.allow_ips`) adds a host name or IP address to a
 `network.allow_ips` block:
