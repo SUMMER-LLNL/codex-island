@@ -56,7 +56,8 @@ Defaults match `~/.codex/config.toml`, override with flags: `--base-url`,
   codex_home/config.toml  CODEX_HOME; rollouts and sqlite land here too
   workspace/              the thread's cwd, the agent's project folder
   home/  tmp/             HOME and TMPDIR of the agent's shell commands
-  logs/events.jsonl       every app-server notification (method + payload)
+  logs/events.jsonl       every app-server notification (method + payload), including those sent outside
+                          turns, such as each MCP server's start-up status
   logs/transcript.log     the rendered transcript, same as the terminal
   logs/app-server.stderr.log  everything the app-server writes to stderr (`-v stderr` also shows it)
   logs/session.json       the codex-island command line (CLI runs), codex command and
@@ -100,6 +101,21 @@ confines the whole process. Otherwise `workspace-write` is used. An outer sandbo
 variable sandbox wrappers set (e.g. `blackhole`), read from the launched process's environment; where that
 cannot be read (no `/proc`, as on macOS) codex keeps `workspace-write`. Pass `--codex-sandbox read-only`,
 `workspace-write` or `danger-full-access` to force a mode.
+
+### Venv mounts for your own sandboxes
+
+`codex-island venv-mounts` prints the same read-only mounts `--mount-venv` grants, for sandboxing other
+programs with blackhole: each venv, its interpreter's symlink targets and base prefix, and the source
+directories of its editable installs. Several venvs are combined into one list, without duplicates.
+
+```bash
+codex-island venv-mounts ~/.venvs/server ~/.venvs/tools > venv-mounts.yaml    # mounts.paths: [ro:...]
+blackhole --config venv-mounts.yaml --config my-policy.yaml -- ~/.venvs/server/bin/python app.py
+codex-island venv-mounts --format paths ~/.venvs/server                       # one directory per line
+```
+
+Blackhole merges `--config` files, so the generated mounts can sit next to a hand-written policy. Run
+the venv's `bin/python` directly inside the sandbox; activating the venv is not needed.
 
 ## Resuming
 

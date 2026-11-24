@@ -147,3 +147,18 @@ def interpreter_read_roots(venv_path: Path) -> list[Path]:
         if not any(root == k or root.is_relative_to(k) for k in kept):
             kept.append(root)
     return kept
+
+
+def venv_read_roots(venv_path: Path) -> list[Path]:
+    """Every directory a sandbox must mount read-only to run the venv's python and import its
+    packages: the venv itself first, then its interpreter's roots (``interpreter_read_roots``,
+    including the base prefix), then the source directories of its editable installs."""
+    venv, _base_prefix = venv_interpreter_roots(venv_path)
+    roots = [venv, *interpreter_read_roots(venv_path)]
+    # Editable installs keep their code in the checkout, outside the venv.
+    return roots + [root for root in editable_source_roots(venv_path) if root not in roots]
+
+
+def venvs_read_roots(venv_paths: list[Path]) -> list[Path]:
+    """``venv_read_roots`` of each venv in turn, as one list without duplicates."""
+    return list(dict.fromkeys(root for venv in venv_paths for root in venv_read_roots(venv)))

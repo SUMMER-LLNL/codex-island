@@ -96,8 +96,21 @@ def test_an_mcp_call_is_red_when_it_failed(tmp_path, status, style):
 
 
 @pytest.mark.parametrize(
-    "status, noted", [("starting", False), ("ready", False), ("failed", True), ("cancelled", False)]
+    "status, style", [("starting", "dim"), ("ready", "dim"), ("cancelled", "dim"), ("failed", "yellow")]
 )
-def test_only_a_failed_mcp_server_is_noted(tmp_path, status, noted):
+def test_every_mcp_server_status_is_shown_and_a_failure_stands_out(tmp_path, status, style):
     note = n("mcpServer/startupStatus/updated", name="example", status=status)
-    assert bool(styles(tmp_path, [note])) is noted
+    [(text, shown)] = styles(tmp_path, [note])
+    assert text.endswith(f"MCP server example: {status}") and shown == style
+
+
+def test_a_failed_mcp_server_shows_its_error_and_reason(tmp_path):
+    note = n(
+        "mcpServer/startupStatus/updated",
+        name="example",
+        status="failed",
+        error="403 Forbidden",
+        failureReason="reauthenticationRequired",
+    )
+    expected = "⚠ MCP server example: failed 403 Forbidden (reauthenticationRequired)"
+    assert styles(tmp_path, [note]) == [(expected, "yellow")]
