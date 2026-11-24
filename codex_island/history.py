@@ -9,7 +9,6 @@ from __future__ import annotations
 import contextlib
 import readline
 from pathlib import Path
-from typing import Any
 
 #: Lines kept in the history file.
 HISTORY_LENGTH = 1000
@@ -29,7 +28,7 @@ def _backend() -> str:
 class InputHistory:
     """The session's prompt history; ``read`` replaces ``input`` for the interactive loop."""
 
-    def __init__(self, path: Path, *, readline: Any | None = ...) -> None:
+    def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.backend = _backend()
         self._last: str | None = None
