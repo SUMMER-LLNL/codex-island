@@ -9,6 +9,7 @@ This is the entire isolation story. A session is a directory::
         .agents/skills/     installed SKILL.md packages, discovered by codex by name + description
       home/  tmp/           HOME and TMPDIR for the agent's shell commands (tmp/ is a tmpfs mount)
       logs/                 harness-owned event logs; the sandbox must not grant these
+      bwrap-shim/           only with gpu: the bwrap shim that passes GPUs into codex's sandbox
 
 The codex process is started with cwd=<root> so the binary finds ``sandbox-config.yaml``,
 while the thread's cwd is ``<root>/workspace`` so the agent cannot rewrite that file.
@@ -41,6 +42,7 @@ from openai_codex.api import AsyncThread
 from openai_codex.types import ReasoningEffort, ReasoningSummary, SandboxMode
 
 from . import __version__
+from .gpu import SHIM_DIR, write_shim
 from .notifications import EVENTS_LOG, NotificationLog, watch_notifications
 from .outer_sandbox import outer_sandbox_engine
 from .skills import SkillSpec, install_skills, resolve_skills
@@ -126,6 +128,9 @@ class SessionSpec:
     mount_venv: Path | None = None
     # Codex's own sandbox mode (config.toml's sandbox_mode). None decides at launch based on outer sandbox
     codex_sandbox: SandboxMode | None = None
+    # GPU access for the agent's commands: a bwrap shim passes the GPU device nodes the outer
+    # sandbox exposes into codex's own sandbox (see gpu.py).
+    gpu: bool = False
     max_subagents: int = 4
     instructions: str = DEVELOPER_INSTRUCTIONS
     extra_config: dict[str, Any] = field(default_factory=dict)  # merged last into config.toml
@@ -190,6 +195,10 @@ class Session:
     @property
     def sandbox_config(self) -> Path:
         return self.root / "sandbox-config.yaml"
+
+    @property
+    def bwrap_shim(self) -> Path:
+        return self.root / SHIM_DIR / "bwrap"
 
     @property
     def skills_dir(self) -> Path:
@@ -271,7 +280,8 @@ class Session:
         s = self.spec
         codex_dir = Path(os.path.realpath(s.codex_bin)).parent
         venv_ro = [self.venv_real, *self.venv_roots] if self.venv_real is not None else []
-        ro = [codex_dir, *venv_ro, *(p.resolve() for p in s.read_roots)]
+        shim = [self.bwrap_shim.parent] if s.gpu else []
+        ro = [codex_dir, *shim, *venv_ro, *(p.resolve() for p in s.read_roots)]
         rw = [
             self.codex_home,
             self.workspace,
@@ -305,6 +315,9 @@ class Session:
             "TMPDIR": str(self.tmp),
             "RUST_LOG": "warn",
         }
+        if self.spec.gpu:  # codex finds bwrap on its PATH: the shim must come first
+            inherited = (env or {}).get("PATH") or os.environ.get("PATH") or ":".join(_SYSTEM_PATH)
+            base["PATH"] = f"{self.bwrap_shim.parent}:{inherited}"
         return CodexConfig(
             codex_bin=str(self.spec.codex_bin),
             cwd=str(self.root),
@@ -319,6 +332,11 @@ class Session:
                 "allow_ips cannot be combined with sandbox_config_file, which is copied "
                 "verbatim; add the hosts to that file's network.allow_ips instead"
             )
+        if self.spec.sandbox_config_file and self.spec.gpu:
+            raise ValueError(
+                "gpu cannot be combined with sandbox_config_file, which is copied verbatim "
+                "and cannot know the session's bwrap shim path; the generated policy mounts it"
+            )
         self.skills = resolve_skills(self.spec.skills, user=self.spec.user_skills, project=self.spec.project_skills)
         if self.spec.mount_venv is not None:  # a bad venv fails here, before anything is created
             self.venv_real, *self.venv_roots = venv_read_roots(self.spec.mount_venv)
@@ -327,6 +345,8 @@ class Session:
         for d in (self.codex_home, self.workspace, self.home, self.tmp, self.logs):
             d.mkdir()
         install_skills(self.skills, self.skills_dir)
+        if self.spec.gpu:
+            write_shim(self.bwrap_shim.parent)
         self._write_config()
         if self.spec.sandbox_config_file:
             shutil.copyfile(self.spec.sandbox_config_file, self.sandbox_config)
@@ -472,24 +492,25 @@ class Session:
 
     def _digests(self) -> dict[str, str]:
         """sha256 of everything that fixes the session's confinement; checked on resume."""
-        return {
-            "config.toml": _sha256(self.codex_home / "config.toml"),
-            "sandbox-config.yaml": _sha256(self.sandbox_config),
-            "codex_bin": _sha256(self.spec.codex_bin),
-        }
+        return {name: _sha256(path) for name, path in self._confining_files().items()}
 
-    def verify(self) -> None:
-        """Raise ``SessionChanged`` unless the binary, sandbox policy and config.toml are
-        byte-identical to the first launch. ``codex_home/`` is writable by the agent, so
-        the digests (kept in ``logs/``, which the agent cannot reach) are the check."""
-        assert self._record is not None, "only a launched session can be verified"
-        recorded = self._record["digests"]
-        paths = {
+    def _confining_files(self) -> dict[str, Path]:
+        files = {
             "config.toml": self.codex_home / "config.toml",
             "sandbox-config.yaml": self.sandbox_config,
             "codex_bin": self.spec.codex_bin,
         }
-        for name, path in paths.items():
+        if self.spec.gpu:
+            files["bwrap_shim"] = self.bwrap_shim
+        return files
+
+    def verify(self) -> None:
+        """Raise ``SessionChanged`` unless the binary, sandbox policy, config.toml and any bwrap shim are
+        byte-identical to the first launch. ``codex_home/`` is writable by the agent, so
+        the digests (kept in ``logs/``, which the agent cannot reach) are the check."""
+        assert self._record is not None, "only a launched session can be verified"
+        recorded = self._record["digests"]
+        for name, path in self._confining_files().items():
             try:
                 same = recorded.get(name) == _sha256(path)
             except OSError as exc:
@@ -544,6 +565,7 @@ class Session:
                 "sandbox_mode": self.sandbox_mode.value if self.sandbox_mode else None,
                 "outer_sandbox": self.outer_sandbox,
                 "mount_venv": str(self.venv_real) if self.venv_real else None,
+                "gpu": self.spec.gpu,
                 "spec": spec_to_json(self.spec),
                 "digests": self._digests(),
             }

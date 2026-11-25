@@ -112,6 +112,14 @@ def main(
             "else workspace-write"
         ),
     ] = AUTO,
+    gpu: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Pass the GPUs the outer sandbox exposes into codex's own sandbox (workspace-write or "
+            "read-only) with a bwrap shim",
+        ),
+    ] = False,
     skill: Annotated[
         list[Path] | None,
         Parameter(
@@ -218,6 +226,7 @@ def main(
             mount_venv,
             sandbox_config,
             codex_sandbox,
+            gpu,
             skill,
             user_skills,
             project_skills,
@@ -348,6 +357,7 @@ def _new_session(
     mount_venv: Path | None,
     sandbox_config: Path | None,
     codex_sandbox: Literal["auto"] | SandboxMode,
+    gpu: bool,
     skill: list[Path],
     user_skills: bool,
     project_skills: bool,
@@ -372,6 +382,7 @@ def _new_session(
         project_skills=project_skills,
         mount_venv=mount_venv,
         codex_sandbox=None if codex_sandbox == AUTO else codex_sandbox,
+        gpu=gpu,
         extra_config=overrides,
         instructions=instructions.read_text() if instructions else DEVELOPER_INSTRUCTIONS,
         model=model or "",
@@ -386,7 +397,7 @@ def _new_session(
         return new_session(spec)
     except SkillError as exc:
         raise SystemExit(f"skill error: {exc}") from exc
-    except ValueError as exc:  # e.g. --allow-ip with --sandbox-config
+    except ValueError as exc:  # e.g. --allow-ip or --gpu with --sandbox-config
         raise SystemExit(str(exc)) from exc
 
 
