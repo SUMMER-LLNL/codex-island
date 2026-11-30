@@ -160,8 +160,13 @@ async def test_open_accepts_a_key_from_os_environ(session, monkeypatch):
 
 
 # ----------------------------------------------------------------------
-# Codex's sandbox mode: "auto" decides at launch
+# Codex's sandbox mode: workspace-write by default, also inside blackhole
 # ----------------------------------------------------------------------
+
+
+def test_the_default_mode_is_workspace_write(session):
+    assert session.spec.codex_sandbox is SandboxMode.workspace_write
+    assert session.codex_toml()["sandbox_mode"] == "workspace-write"
 
 
 def opened_codex(engine):
@@ -185,28 +190,17 @@ def opened_codex(engine):
     return FakeCodex, started
 
 
-@pytest.mark.parametrize(
-    "engine, mode",
-    [("blackhole", SandboxMode.danger_full_access), (None, SandboxMode.workspace_write)],
-)
+@pytest.mark.parametrize("engine", ["blackhole", None])
 @pytest.mark.asyncio
-async def test_auto_picks_the_mode_from_the_outer_sandbox(session, monkeypatch, engine, mode):
-    from openai_codex import Sandbox
-
+async def test_the_default_stays_workspace_write_inside_blackhole(session, monkeypatch, engine):
     fake, started = opened_codex(engine)
     monkeypatch.setattr(sandbox, "AsyncCodex", fake)
     monkeypatch.setattr(sandbox, "outer_sandbox_engine", lambda codex: engine)
 
     await session.open(env={"CODEX_ISLAND_TEST_KEY": "secret"})
 
-    expected = Sandbox.full_access if engine else Sandbox.workspace_write
-    assert started["sandbox"] == expected
-    assert (session.sandbox_mode, session.outer_sandbox) == (mode, engine)
-
-
-def test_auto_leaves_the_mode_out_of_config_toml(session):
-    assert session.spec.codex_sandbox is None
-    assert "sandbox_mode" not in session.codex_toml()
+    assert session.sandbox_mode is SandboxMode.workspace_write
+    assert "sandbox" not in started  # config.toml holds it
 
 
 @pytest.mark.asyncio
@@ -237,9 +231,9 @@ async def test_an_explicit_mode_is_written_to_config_and_not_overridden(tmp_path
 # ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("engine, mode", [("blackhole", "danger-full-access"), (None, "workspace-write")])
+@pytest.mark.parametrize("engine", ["blackhole", None])
 @pytest.mark.asyncio
-async def test_the_chosen_mode_is_written_into_config_toml(session, monkeypatch, engine, mode):
+async def test_the_mode_in_config_toml_is_the_one_given(session, monkeypatch, engine):
     import tomllib
 
     fake, _ = opened_codex(engine)
@@ -249,8 +243,8 @@ async def test_the_chosen_mode_is_written_into_config_toml(session, monkeypatch,
     await session.open(env={"CODEX_ISLAND_TEST_KEY": "secret"})
 
     text = (session.codex_home / "config.toml").read_text()
-    assert tomllib.loads(text)["sandbox_mode"] == mode
-    assert text.startswith(f"# sandbox_mode chosen at launch (auto; outer sandbox: {engine or 'none'})")
+    assert tomllib.loads(text)["sandbox_mode"] == "workspace-write"
+    assert not text.startswith("#")  # no "chosen at launch" header any more
 
 
 @pytest.mark.asyncio
@@ -273,8 +267,8 @@ async def test_session_json_records_what_ran(session, monkeypatch):
         "stdio://",
     ]
     assert (record["codex_sandbox"], record["sandbox_mode"], record["outer_sandbox"]) == (
-        "auto",
-        "danger-full-access",
+        "workspace-write",
+        "workspace-write",
         "blackhole",
     )
     assert record["session"] == session.id
@@ -511,8 +505,8 @@ def test_plain_strings_become_the_sdk_s_enums(tmp_path):
     assert spec.effort is ReasoningEffort.high
 
 
-def test_auto_is_none(tmp_path):
-    assert (
+def test_auto_is_gone(tmp_path):
+    with pytest.raises(ValueError, match="auto"):
         SessionSpec(
             codex_bin=fake_codex_bin(tmp_path),
             sessions_dir=tmp_path,
@@ -520,9 +514,7 @@ def test_auto_is_none(tmp_path):
             base_url="https://my.base.url/v1",
             model="test-model",
             api_key_env="API_KEY",
-        ).codex_sandbox
-        is None
-    )
+        )
 
 
 @pytest.mark.parametrize(
@@ -579,7 +571,9 @@ def test_config_toml_holds_codex_s_spellings(tmp_path):
     )
 
 
-@pytest.mark.parametrize("option, value", [("--codex-sandbox", "sandboxed"), ("--effort", "extreme")])
+@pytest.mark.parametrize(
+    "option, value", [("--codex-sandbox", "sandboxed"), ("--codex-sandbox", "auto"), ("--effort", "extreme")]
+)
 def test_the_cli_rejects_an_unknown_value(tmp_path, monkeypatch, option, value):
     from codex_island import cli
 
@@ -600,7 +594,7 @@ def test_the_cli_rejects_an_unknown_value(tmp_path, monkeypatch, option, value):
     assert not (tmp_path / "sessions").exists()  # refused before a session was created
 
 
-def test_the_cli_maps_auto_to_none(tmp_path, monkeypatch, capsys):
+def test_the_cli_defaults_to_workspace_write(tmp_path, monkeypatch, capsys):
     from codex_island import cli
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -611,8 +605,6 @@ def test_the_cli_maps_auto_to_none(tmp_path, monkeypatch, capsys):
                 str(fake_codex_bin(tmp_path)),
                 "--sessions-dir",
                 str(tmp_path / "sessions"),
-                "--codex-sandbox",
-                "auto",
                 "--effort",
                 "low",
                 "--dry-run",
@@ -620,4 +612,149 @@ def test_the_cli_maps_auto_to_none(tmp_path, monkeypatch, capsys):
         )
     assert exit_info.value.code in (0, None)
     out = capsys.readouterr().out
-    assert "codex sandbox: auto" in out and 'model_reasoning_effort = "low"' in out
+    assert "codex sandbox: workspace-write" in out and 'sandbox_mode = "workspace-write"' in out
+    assert 'model_reasoning_effort = "low"' in out
+
+# ----------------------------------------------------------------------
+# danger-full-access without an outer sandbox needs consent
+# ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def dangerous(tmp_path):
+    created = new_session(
+        SessionSpec(
+            codex_bin=fake_codex_bin(tmp_path),
+            sessions_dir=tmp_path,
+            api_key_env="CODEX_ISLAND_TEST_KEY",
+            codex_sandbox="danger-full-access",
+            base_url="https://my.base.url/v1",
+            model="test-model",
+        )
+    )
+    yield created
+    created.destroy()
+
+
+def closing_codex(engine, events):
+    fake, started = opened_codex(engine)
+
+    class Closing(fake):
+        async def close(self):
+            events.append("close")
+
+    return Closing, started
+
+
+@pytest.mark.asyncio
+async def test_unsandboxed_full_access_is_refused_without_consent(dangerous, monkeypatch):
+    events: list = []
+    fake, started = closing_codex(None, events)
+    monkeypatch.setattr(sandbox, "AsyncCodex", fake)
+    monkeypatch.setattr(sandbox, "outer_sandbox_engine", lambda codex: None)
+
+    with pytest.raises(sandbox.UnsandboxedRefused, match="dangerously-allow-unsandboxed"):
+        await dangerous.open(env={"CODEX_ISLAND_TEST_KEY": "secret"})
+
+    assert started == {}  # no thread was started
+    assert events == ["close"]  # the app-server was stopped
+    assert not (dangerous.logs / "session.json").exists()  # nothing to resume
+
+
+@pytest.mark.asyncio
+async def test_a_declined_confirmation_refuses(dangerous, monkeypatch):
+    asked = []
+    fake, started = opened_codex(None)
+    monkeypatch.setattr(sandbox, "AsyncCodex", fake)
+    monkeypatch.setattr(sandbox, "outer_sandbox_engine", lambda codex: None)
+
+    with pytest.raises(sandbox.UnsandboxedRefused):
+        await dangerous.open(
+            env={"CODEX_ISLAND_TEST_KEY": "secret"}, confirm_unsandboxed=lambda w: asked.append(w) or False
+        )
+
+    assert asked == [sandbox.UNSANDBOXED_WARNING]
+    assert started == {}
+
+
+@pytest.mark.parametrize("consent", [{"allow_unsandboxed": True}, {"confirm_unsandboxed": lambda w: True}])
+@pytest.mark.asyncio
+async def test_allowed_or_confirmed_unsandboxed_full_access_runs(dangerous, monkeypatch, consent):
+    fake, started = opened_codex(None)
+    monkeypatch.setattr(sandbox, "AsyncCodex", fake)
+    monkeypatch.setattr(sandbox, "outer_sandbox_engine", lambda codex: None)
+
+    await dangerous.open(env={"CODEX_ISLAND_TEST_KEY": "secret"}, **consent)
+
+    assert dangerous.sandbox_mode is SandboxMode.danger_full_access
+    assert started  # the thread started
+
+
+@pytest.mark.asyncio
+async def test_full_access_inside_blackhole_never_asks(dangerous, monkeypatch):
+    fake, started = opened_codex("blackhole")
+    monkeypatch.setattr(sandbox, "AsyncCodex", fake)
+    monkeypatch.setattr(sandbox, "outer_sandbox_engine", lambda codex: "blackhole")
+
+    def never(warning):
+        raise AssertionError("asked inside blackhole")
+
+    await dangerous.open(env={"CODEX_ISLAND_TEST_KEY": "secret"}, confirm_unsandboxed=never)
+
+    assert started
+
+
+@pytest.mark.parametrize("mode", ["workspace-write", "read-only"])
+@pytest.mark.asyncio
+async def test_confined_modes_never_ask(tmp_path, monkeypatch, mode):
+    created = new_session(
+        SessionSpec(
+            codex_bin=fake_codex_bin(tmp_path),
+            sessions_dir=tmp_path,
+            api_key_env="CODEX_ISLAND_TEST_KEY",
+            codex_sandbox=mode,
+            base_url="https://my.base.url/v1",
+            model="test-model",
+        )
+    )
+    fake, started = opened_codex(None)
+    monkeypatch.setattr(sandbox, "AsyncCodex", fake)
+    monkeypatch.setattr(sandbox, "outer_sandbox_engine", lambda codex: None)
+
+    await created.open(env={"CODEX_ISLAND_TEST_KEY": "secret"})  # no consent given, none needed
+
+    assert started
+    created.destroy()
+
+
+def test_without_a_terminal_the_cli_refuses_to_confirm(monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    from codex_island import cli
+
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO("y\n"))
+    out = io.StringIO()
+
+    assert cli._confirm_unsandboxed(Console(file=out), sandbox.UNSANDBOXED_WARNING) is False
+    assert "not a terminal" in out.getvalue()
+
+
+@pytest.mark.parametrize("answer, expected", [("y", True), ("yes", True), ("", False), ("n", False)])
+def test_the_cli_asks_on_a_terminal(monkeypatch, answer, expected):
+    import io
+
+    from rich.console import Console
+
+    from codex_island import cli
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(cli.sys, "stdin", Tty())
+    console = Console(file=io.StringIO())
+    monkeypatch.setattr(console, "input", lambda prompt: answer)
+
+    assert cli._confirm_unsandboxed(console, sandbox.UNSANDBOXED_WARNING) is expected

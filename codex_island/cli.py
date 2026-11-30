@@ -35,11 +35,11 @@ from rich.text import Text
 from .history import InputHistory
 from .images import ImageError, image_label, inline_image, path_text, read_image, terminal_shows_images, thumbnail
 from .sandbox import (
-    AUTO,
     DEVELOPER_INSTRUCTIONS,
     Session,
     SessionChanged,
     SessionSpec,
+    UnsandboxedRefused,
     deep_merge,
     load_session,
     new_session,
@@ -106,18 +106,26 @@ def main(
         Parameter(help="Use this sandbox-config.yaml verbatim instead of generating one"),
     ] = None,
     codex_sandbox: Annotated[
-        Literal["auto"] | SandboxMode,
+        SandboxMode,
         Parameter(
-            help="codex's own sandbox; auto picks danger-full-access inside an outer sandbox such as blackhole, "
-            "else workspace-write"
+            help="codex's own sandbox, also inside an outer sandbox such as blackhole. danger-full-access "
+            "with no outer sandbox asks for confirmation first"
         ),
-    ] = AUTO,
+    ] = SandboxMode.workspace_write,
+    dangerously_allow_unsandboxed: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Run danger-full-access without an outer sandbox and without asking: you accept that the "
+            "agent's commands run with your full user permissions",
+        ),
+    ] = False,
     gpu: Annotated[
         bool,
         Parameter(
             negative="",
-            help="Pass the GPUs the outer sandbox exposes into codex's own sandbox (workspace-write or "
-            "read-only) with a bwrap shim",
+            help="Pass the GPUs the outer sandbox exposes into codex's own sandbox (workspace-write, the "
+            "default, or read-only) with a bwrap shim",
         ),
     ] = False,
     skill: Annotated[
@@ -252,8 +260,8 @@ def main(
                 f"(outer sandbox: {session.outer_sandbox or 'none'}); binary, sandbox policy and "
                 f"config.toml verified unchanged[/dim]"
             )
-        elif session.spec.codex_sandbox is None:
-            console.print("[dim]codex sandbox: auto (decided at launch)[/dim]")
+        else:
+            console.print(f"[dim]codex sandbox: {session.spec.codex_sandbox.value}[/dim]")
         console.print((session.codex_home / "config.toml").read_text(), markup=False)
         console.print(session.sandbox_config.read_text(), markup=False)
         return
@@ -274,10 +282,13 @@ def main(
                 markdown=not plain,
                 thumbnails=not json_
                 and (thumbnails == "on" or (thumbnails == "auto" and terminal_shows_images())),
+                allow_unsandboxed=dangerously_allow_unsandboxed,
             )
         )
     except SessionChanged as exc:
         resumable = False  # the same command would be refused again
+        raise SystemExit(str(exc)) from exc
+    except UnsandboxedRefused as exc:
         raise SystemExit(str(exc)) from exc
     finally:
         if rm:
@@ -294,6 +305,20 @@ def main(
                     highlight=False,
                     soft_wrap=True,
                 )  # one line, so it copies and pastes whole
+
+
+def _confirm_unsandboxed(console: Console, warning: str) -> bool:
+    """Ask on the terminal whether to run unconfined; no terminal to ask on means no."""
+    if not sys.stdin.isatty():
+        console.print(Text("warning: ", style="bold red") + Text(warning), soft_wrap=True)
+        console.print("[dim]stdin is not a terminal, so nobody can confirm; refusing[/dim]")
+        return False
+    console.print(Text("warning: ", style="bold red") + Text(warning), soft_wrap=True)
+    try:
+        answer = console.input(Text("Run unsandboxed anyway? [y/N] ", style="bold"))
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
 
 
 #: --sessions-dir as main() defaults it; the resume hint leaves it out when unchanged.
@@ -330,6 +355,7 @@ _RESUME_OPTIONS = {
     "rm",
     "dry_run",
     "resume",
+    "dangerously_allow_unsandboxed",  # consent is given per launch, never recorded
 }
 
 
@@ -356,7 +382,7 @@ def _new_session(
     allow_ip: list[str],
     mount_venv: Path | None,
     sandbox_config: Path | None,
-    codex_sandbox: Literal["auto"] | SandboxMode,
+    codex_sandbox: SandboxMode,
     gpu: bool,
     skill: list[Path],
     user_skills: bool,
@@ -381,7 +407,7 @@ def _new_session(
         user_skills=user_skills,
         project_skills=project_skills,
         mount_venv=mount_venv,
-        codex_sandbox=None if codex_sandbox == AUTO else codex_sandbox,
+        codex_sandbox=codex_sandbox,
         gpu=gpu,
         extra_config=overrides,
         instructions=instructions.read_text() if instructions else DEVELOPER_INSTRUCTIONS,
@@ -415,6 +441,7 @@ async def _run(
     show_stderr: bool,
     markdown: bool = True,
     thumbnails: bool = False,
+    allow_unsandboxed: bool = False,
 ) -> None:
     resumed = session.resuming  # before open(), which makes every session "resuming" from then on
     recorder = Recorder(
@@ -436,6 +463,8 @@ async def _run(
     codex, thread = await session.open(
         on_stderr=stderr_lines.put if show_stderr else None,
         on_notification=thread_events.put,
+        allow_unsandboxed=allow_unsandboxed,
+        confirm_unsandboxed=lambda warning: _confirm_unsandboxed(console, warning),
     )
     if splash:
         # Older app-servers send no serverInfo; the SDK then reconstructs it from the userAgent

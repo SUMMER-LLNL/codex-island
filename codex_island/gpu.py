@@ -9,8 +9,8 @@ puts a shim first on the app-server's PATH. The shim re-execs the real bwrap wit
 binding them earlier would be shadowed by that fresh ``/dev``.
 
 The outer sandbox (blackhole) already exposes the nodes; the shim only carries them
-through codex's fresh ``/dev``. Under ``danger-full-access`` (what "auto" picks inside
-blackhole) codex runs no bwrap and the shim is unused.
+through codex's fresh ``/dev``. Under ``danger-full-access`` codex runs no bwrap and the
+shim is unused.
 
 This relies on codex internals (bwrap from PATH, a literal ``--dev /dev``), checked
 with codex 0.169. When a later codex stops matching, the shim warns on stderr and runs

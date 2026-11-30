@@ -1,10 +1,8 @@
 """Detect whether codex runs inside an outer sandbox such as blackhole.
 
 Sandbox wrappers export ``SANDBOX_ENGINE`` (e.g. ``blackhole``) and then exec the engine, so the
-process codex-island launched carries the variable once the app-server is up. Codex's own
-sandbox (bubblewrap on Linux) is then redundant, and inside blackhole a ``workspace-write``
-sandbox hangs every command once two run at the same time. ``Session.open`` uses this
-to pick ``danger-full-access`` under an outer sandbox and ``workspace-write`` otherwise.
+process codex-island launched carries the variable once the app-server is up. ``Session.open``
+uses this to refuse ``danger-full-access`` without an outer sandbox unless the user consents.
 """
 
 from __future__ import annotations
@@ -50,7 +48,7 @@ def outer_sandbox_engine(codex: Any, proc: Path = Path("/proc")) -> str | None:
         process = getattr(process, name, None)
     pid = getattr(process, "pid", None)
     if pid is None:
-        # Detection matters: under blackhole the fallback, workspace-write, hangs commands.
+        # Detection matters: without it, danger-full-access under blackhole asks for consent.
         log.error(
             "cannot detect an outer sandbox: the openai-codex SDK no longer exposes its process "
             "(tested with 0.163); pass codex_sandbox explicitly if codex runs inside one"
