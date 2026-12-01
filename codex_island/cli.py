@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import io
 import json
@@ -20,10 +21,12 @@ from typing import Annotated, Any, Literal
 
 import openai_codex
 from cyclopts import App, Parameter
+from markdown_it import MarkdownIt
 from openai_codex.generated.v2_all import McpServerStartupState, McpToolCallStatus
 from openai_codex.models import Notification
 from openai_codex.types import ReasoningEffort, SandboxMode, TurnStatus
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.text import Text
@@ -147,6 +150,10 @@ def main(
         ),
     ] = False,
     no_reasoning: Annotated[bool, Parameter(negative="", help="Hide reasoning summaries")] = False,
+    plain: Annotated[
+        bool,
+        Parameter(negative="", help="Show the agent's messages as raw text, without Markdown formatting"),
+    ] = False,
     verbose: Annotated[
         bool | Literal["stderr"],
         Parameter(
@@ -246,6 +253,7 @@ def main(
                 not no_reasoning,
                 splash=bool(verbose),
                 show_stderr=verbose == "stderr",
+                markdown=not plain,
             )
         )
     except SessionChanged as exc:
@@ -296,6 +304,7 @@ _RESUME_OPTIONS = {
     "timeout",
     "json_",
     "no_reasoning",
+    "plain",
     "verbose",
     "rm",
     "dry_run",
@@ -381,9 +390,17 @@ async def _run(
     *,
     splash: bool,
     show_stderr: bool,
+    markdown: bool = True,
 ) -> None:
     resumed = session.resuming  # before open(), which makes every session "resuming" from then on
-    recorder = Recorder(session.logs, console, json_out=json_out, show_reasoning=show_reasoning, verbose=splash)
+    recorder = Recorder(
+        session.logs,
+        console,
+        json_out=json_out,
+        show_reasoning=show_reasoning,
+        verbose=splash,
+        markdown=markdown,
+    )
     if resumed:
         recorder.rule(f"resumed thread {session.thread_id}")
     # The tap runs on the SDK's stderr thread; lines wait here until the main loop prints them.
@@ -514,6 +531,11 @@ class Recorder:
 
     With ``logs=None`` nothing is written to disk and notifications are only rendered to
     ``console``: for a caller that logs the session itself (see ``AnsiRenderer``).
+
+    With ``markdown`` (the default) a completed agent message that uses Markdown (a table, a
+    heading, a list, ...) is also shown formatted, in an "assistant" panel below the text that
+    streamed in as the agent wrote it; a terminal cannot reliably rewrite text that has
+    scrolled. A message that did not stream is shown formatted only.
     """
 
     def __init__(
@@ -524,6 +546,7 @@ class Recorder:
         json_out: bool,
         show_reasoning: bool,
         verbose: bool = False,
+        markdown: bool = True,
     ) -> None:
         self._events = (logs / "events.jsonl").open("a", encoding="utf-8") if logs is not None else None
         self._transcript = (logs / "transcript.log").open("a", encoding="utf-8") if logs is not None else None
@@ -535,6 +558,7 @@ class Recorder:
         self._json_out = json_out
         self._show_reasoning = show_reasoning
         self._verbose = verbose
+        self._markdown = markdown
         self._streaming: dict[str, str] = {}  # item id -> "message" | "reasoning" | "command"
         self._open_line = False
 
@@ -700,13 +724,16 @@ class Recorder:
         elif not completed:
             return
         elif kind == "agentMessage":
-            if self._streamed(item_id, "message"):
+            text = item.text or ""
+            streamed = self._streamed(item_id, "message")
+            if streamed:
                 self._end_line()
-            else:
+            formatted = self._markdown and _looks_like_markdown(text)
+            if not streamed or formatted:  # a streamed plain message is already on screen
                 phase = _val(getattr(item, "phase", None))
                 self._print(
                     Panel(
-                        Text(item.text or ""),
+                        Markdown(text) if self._markdown else Text(text),
                         title=f"assistant{f' [{phase}]' if phase else ''}",
                         border_style="green",
                     )
@@ -740,6 +767,28 @@ class Recorder:
             self.note(f"web search attempted: {getattr(item, 'query', '')}")
 
 
+#: Markdown token types that format as the text already reads: paragraphs of plain text and
+#: line breaks. Any other token (a table, heading, list, code, emphasis, link, quote, ...)
+#: makes the formatted message look different.
+_PLAIN_TOKENS = frozenset({"paragraph_open", "paragraph_close", "inline", "text", "softbreak", "hardbreak"})
+
+
+@functools.cache
+def _markdown_parser() -> MarkdownIt:
+    """The parser rich renders Markdown with (CommonMark plus tables), built on first use."""
+    return MarkdownIt("commonmark").enable("table")
+
+
+def _looks_like_markdown(text: str) -> bool:
+    """Whether formatting ``text`` as Markdown would change how it looks."""
+    for token in _markdown_parser().parse(text):
+        if token.type not in _PLAIN_TOKENS:
+            return True
+        if any(child.type not in _PLAIN_TOKENS for child in token.children or []):
+            return True
+    return False
+
+
 class AnsiRenderer:
     """Renders notifications as the CLI shows them, returned as ANSI text instead of printed.
 
@@ -753,7 +802,7 @@ class AnsiRenderer:
     MIN_WIDTH = 20
     MAX_WIDTH = 500
 
-    def __init__(self, *, width: int = 100, show_reasoning: bool = True) -> None:
+    def __init__(self, *, width: int = 100, show_reasoning: bool = True, markdown: bool = True) -> None:
         self._buffer = io.StringIO()
         self._console = Console(
             file=self._buffer,
@@ -762,7 +811,9 @@ class AnsiRenderer:
             width=width,
             legacy_windows=False,
         )
-        self._recorder = Recorder(None, self._console, json_out=False, show_reasoning=show_reasoning)
+        self._recorder = Recorder(
+            None, self._console, json_out=False, show_reasoning=show_reasoning, markdown=markdown
+        )
 
     @property
     def width(self) -> int:

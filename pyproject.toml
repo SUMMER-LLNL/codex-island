@@ -17,6 +17,7 @@ dependencies = [
     "openai-codex>=0.154.0",
     "cyclopts>=4",
     "rich",
+    "markdown-it-py",
     "pyyaml",
     "tomli-w",
 ]

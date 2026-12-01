@@ -162,3 +162,93 @@ def test_the_ansi_renderer_can_be_resized():
     assert renderer.width == AnsiRenderer.MIN_WIDTH
     renderer.resize(10**8)  # a bad width must not make every divider huge
     assert renderer.width == AnsiRenderer.MAX_WIDTH
+
+
+# ----------------------------------------------------------------------
+# Agent messages formatted as Markdown
+# ----------------------------------------------------------------------
+
+TABLE = "Ranked:\n\n| smiles | density |\n|---|---|\n| CCO | 0.79 |\n| CCN | 0.69 |"
+
+
+def agent_message(text, item_id="m1", streamed=True):
+    notes = []
+    if streamed:
+        notes.append(n("item/agentMessage/delta", threadId=TH, turnId=T, itemId=item_id, delta=text))
+    notes.append(completed(item("agentMessage", id=item_id, text=text)))
+    return notes
+
+
+def rendered(notes, **kwargs):
+    import re
+
+    from codex_island.cli import AnsiRenderer
+
+    renderer = AnsiRenderer(width=80, **kwargs)
+    text = "".join(renderer.render(note) for note in notes)
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def test_a_streamed_table_is_shown_formatted_below_the_raw_text():
+    plain = rendered(agent_message(TABLE))
+
+    assert "| CCO | 0.79 |" in plain  # the raw text as it streamed in
+    assert "─" in plain and "assistant" in plain  # then the formatted table in its panel
+    assert any("CCO" in line and "|" not in line for line in plain.splitlines())
+
+
+def test_streamed_plain_prose_is_not_shown_twice():
+    plain = rendered(agent_message("All five candidates are valid."))
+
+    assert plain.count("All five candidates are valid.") == 1
+    assert "assistant" in plain  # the streamed line keeps its label
+    assert "╭" not in plain  # no panel
+
+
+def test_a_message_that_did_not_stream_is_formatted():
+    plain = rendered(agent_message("# Plan\n\n- rank\n- report", streamed=False))
+
+    assert "Plan" in plain and "# Plan" not in plain
+    assert "• rank" in plain or "rank" in plain
+
+
+def test_markdown_can_be_turned_off():
+    plain = rendered(agent_message(TABLE, streamed=False), markdown=False)
+
+    assert "| CCO | 0.79 |" in plain  # raw, in its panel
+    assert plain.count("CCO") == 1
+
+
+def test_streamed_markdown_is_not_formatted_when_turned_off():
+    plain = rendered(agent_message(TABLE), markdown=False)
+
+    assert plain.count("CCO") == 1  # raw only, no formatted copy
+
+
+@pytest.mark.parametrize(
+    "text, formatted",
+    [
+        ("All five candidates are valid.", False),
+        ("Line one\nline two, a - b and 1/2.", False),
+        ("| smiles | density |\n|---|---|\n| CCO | 0.79 |", True),
+        ("smiles | density\n--- | ---\nCCO | 0.79", True),  # a table without outer pipes
+        ("# Plan", True),
+        ("- rank\n- report", True),
+        ("1. rank", True),
+        ("Use `rank.py` next.", True),  # inline code
+        ("> quoted", True),
+        ("**bold** text", True),
+        ("see [docs](http://docs.example)", True),
+        ("```\nx = 1\n```", True),
+    ],
+)
+def test_markdown_is_recognised_as_rich_renders_it(text, formatted):
+    from codex_island.cli import _looks_like_markdown
+
+    assert _looks_like_markdown(text) is formatted
+
+
+def test_the_markdown_parser_is_built_once():
+    from codex_island.cli import _markdown_parser
+
+    assert _markdown_parser() is _markdown_parser()
