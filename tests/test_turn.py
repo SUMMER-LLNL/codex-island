@@ -14,6 +14,7 @@ class StubHandle:
         self._notifications = notifications
         self._delay = delay
         self.interrupted = False
+        self.steered = []
 
     async def stream(self):
         for notification in self._notifications:
@@ -22,6 +23,9 @@ class StubHandle:
 
     async def interrupt(self):
         self.interrupted = True
+
+    async def steer(self, text):
+        self.steered.append(text)
 
 
 class StubThread:
@@ -133,3 +137,19 @@ async def test_a_stalled_codex_still_times_out_with_a_slow_consumer():
         async for _ in turn.notifications():
             await asyncio.sleep(0.01)
     assert thread.handle.interrupted
+
+
+@pytest.mark.asyncio
+async def test_steer_reaches_only_a_running_turn():
+    thread = StubThread(build(), delay=0.01)
+    turn = Turn(thread, "go")
+
+    assert not await turn.steer("too early")  # not started
+    stream = turn.notifications()
+    await anext(stream)
+    assert await turn.steer("use a smaller basis set")
+    assert not await turn.steer("   ")  # nothing to send
+    _ = [n async for n in stream]
+    assert not await turn.steer("too late")  # finished
+
+    assert thread.handle.steered == ["use a smaller basis set"]

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import io
 import json
 import os
 import queue
@@ -509,20 +510,26 @@ def _short(value: Any, limit: int = 600) -> str:
 
 
 class Recorder:
-    """Writes every notification to ``events.jsonl`` and renders it to the terminal + ``transcript.log``."""
+    """Writes every notification to ``events.jsonl`` and renders it to the terminal + ``transcript.log``.
+
+    With ``logs=None`` nothing is written to disk and notifications are only rendered to
+    ``console``: for a caller that logs the session itself (see ``AnsiRenderer``).
+    """
 
     def __init__(
         self,
-        logs: Path,
+        logs: Path | None,
         console: Console,
         *,
         json_out: bool,
         show_reasoning: bool,
         verbose: bool = False,
     ) -> None:
-        self._events = (logs / "events.jsonl").open("a", encoding="utf-8")
-        self._transcript = (logs / "transcript.log").open("a", encoding="utf-8")
-        self._consoles = [Console(file=self._transcript, force_terminal=False, no_color=True, width=120)]
+        self._events = (logs / "events.jsonl").open("a", encoding="utf-8") if logs is not None else None
+        self._transcript = (logs / "transcript.log").open("a", encoding="utf-8") if logs is not None else None
+        self._consoles = []
+        if self._transcript is not None:
+            self._consoles.append(Console(file=self._transcript, force_terminal=False, no_color=True, width=120))
         if not json_out:
             self._consoles.append(console)
         self._json_out = json_out
@@ -533,8 +540,10 @@ class Recorder:
 
     def close(self) -> None:
         self._end_line()
-        self._events.close()
-        self._transcript.close()
+        if self._events is not None:
+            self._events.close()
+        if self._transcript is not None:
+            self._transcript.close()
 
     # -- output helpers ------------------------------------------------------------------
     def _print(self, *args: Any, **kw: Any) -> None:
@@ -582,7 +591,7 @@ class Recorder:
     def emit(self, n: Notification, *, logged: bool = False) -> None:
         """Record and render ``n``; ``logged`` if it is already in ``events.jsonl``."""
         record = {"method": n.method, "payload": jsonable(n.payload)}
-        if not logged:
+        if not logged and self._events is not None:
             self._events.write(json.dumps(record, default=str) + "\n")
             self._events.flush()
         if self._json_out:
@@ -729,6 +738,61 @@ class Recorder:
             )
         elif kind == "webSearch":
             self.note(f"web search attempted: {getattr(item, 'query', '')}")
+
+
+class AnsiRenderer:
+    """Renders notifications as the CLI shows them, returned as ANSI text instead of printed.
+
+    For a front end that draws its own terminal (a browser terminal, for instance) over a
+    session it already logs: nothing is written to disk. ``render`` keeps the CLI's state
+    across calls, so streamed deltas and their completions are shown once, as in the CLI.
+    """
+
+    #: Narrowest and widest width ``resize`` accepts: dividers and wrapping need some room,
+    #: and a divider is as wide as the console, so the width also bounds its memory.
+    MIN_WIDTH = 20
+    MAX_WIDTH = 500
+
+    def __init__(self, *, width: int = 100, show_reasoning: bool = True) -> None:
+        self._buffer = io.StringIO()
+        self._console = Console(
+            file=self._buffer,
+            force_terminal=True,
+            color_system="standard",
+            width=width,
+            legacy_windows=False,
+        )
+        self._recorder = Recorder(None, self._console, json_out=False, show_reasoning=show_reasoning)
+
+    @property
+    def width(self) -> int:
+        return self._console.width
+
+    def resize(self, width: int) -> None:
+        """Render at ``width`` columns from now on (text already rendered keeps its width),
+        kept between ``MIN_WIDTH`` and ``MAX_WIDTH``."""
+        self._console.width = min(self.MAX_WIDTH, max(self.MIN_WIDTH, int(width)))
+
+    def _take(self) -> str:
+        text = self._buffer.getvalue()
+        self._buffer.seek(0)
+        self._buffer.truncate()
+        return text
+
+    def render(self, notification: Notification) -> str:
+        """The ANSI text the CLI would print for ``notification`` (may be empty)."""
+        self._recorder.emit(notification, logged=True)
+        return self._take()
+
+    def note(self, text: str) -> str:
+        """A yellow note line, as the CLI prints warnings."""
+        self._recorder.note(text)
+        return self._take()
+
+    def rule(self, title: str) -> str:
+        """A divider line, as the CLI marks a resumed thread."""
+        self._recorder.rule(title)
+        return self._take()
 
 
 @app.command(name="venv-mounts")

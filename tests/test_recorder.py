@@ -114,3 +114,51 @@ def test_a_failed_mcp_server_shows_its_error_and_reason(tmp_path):
     )
     expected = "⚠ MCP server example: failed 403 Forbidden (reauthenticationRequired)"
     assert styles(tmp_path, [note]) == [(expected, "yellow")]
+
+
+# ----------------------------------------------------------------------
+# AnsiRenderer: the CLI's rendering, as text for another terminal
+# ----------------------------------------------------------------------
+
+
+def test_the_ansi_renderer_matches_the_cli_and_writes_no_files(tmp_path, monkeypatch):
+    import re
+
+    from codex_island.cli import AnsiRenderer
+
+    monkeypatch.chdir(tmp_path)
+    renderer = AnsiRenderer(width=120)
+    rendered = "".join(renderer.render(note) for note in build())
+
+    assert "\x1b[" in rendered  # coloured, for a terminal
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", rendered)
+    assert plain.count("Consider the inputs.") == 1  # streamed once, as in the CLI
+    assert "$ python summarize.py" in plain
+    assert "⚙ tools.lookup → failed" in plain
+    assert list(tmp_path.iterdir()) == []  # no events.jsonl or transcript.log
+
+
+def test_the_ansi_renderer_returns_only_new_text():
+    from codex_island.cli import AnsiRenderer
+
+    renderer = AnsiRenderer()
+    first = renderer.note("one")
+    second = renderer.note("two")
+
+    assert "one" in first and "one" not in second and "two" in second
+
+
+def test_the_ansi_renderer_can_be_resized():
+    import re
+
+    from codex_island.cli import AnsiRenderer
+
+    renderer = AnsiRenderer(width=100)
+    renderer.resize(40)
+    divider = re.sub(r"\x1b\[[0-9;]*m", "", renderer.rule("x")).rstrip("\n")
+
+    assert renderer.width == 40 and len(divider) == 40
+    renderer.resize(5)
+    assert renderer.width == AnsiRenderer.MIN_WIDTH
+    renderer.resize(10**8)  # a bad width must not make every divider huge
+    assert renderer.width == AnsiRenderer.MAX_WIDTH
