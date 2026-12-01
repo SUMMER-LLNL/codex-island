@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import getpass
 import inspect
 import io
 import json
@@ -501,10 +502,20 @@ async def _run(
 
 
 def _prompt_text(console: Console) -> str:
-    """The ``you>`` prompt as plain text with ANSI color codes when the console has color."""
+    """The ``<username>>`` prompt (``you>`` when the user is unknown) as plain text with
+    ANSI color codes when the console has color."""
     with console.capture() as captured:
-        console.print("[bold blue]you>[/bold blue] ", end="")
+        console.print(Text(f"{_prompt_name()}>", style="bold blue"), " ", end="", sep="")
     return captured.get()
+
+
+def _prompt_name() -> str:
+    """The user's login name for the input prompt, or ``you`` when it cannot be found."""
+    try:
+        name = getpass.getuser()
+    except Exception:  # no login name in the environment or the password database
+        return "you"
+    return "".join(c for c in name if c.isprintable()) or "you"
 
 
 # --------------------------------------------------------------------------------------

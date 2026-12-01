@@ -252,3 +252,22 @@ def test_the_markdown_parser_is_built_once():
     from codex_island.cli import _markdown_parser
 
     assert _markdown_parser() is _markdown_parser()
+
+
+def test_the_prompt_names_the_user(monkeypatch):
+    from codex_island import cli
+
+    monkeypatch.setattr(cli.getpass, "getuser", lambda: "ada")
+    assert cli._prompt_text(Console(no_color=True)) == "ada> "
+
+
+def test_the_prompt_says_you_without_a_login_name(monkeypatch):
+    from codex_island import cli
+
+    def no_user():
+        raise OSError("no login name")
+
+    monkeypatch.setattr(cli.getpass, "getuser", no_user)
+    assert cli._prompt_text(Console(no_color=True)) == "you> "
+    monkeypatch.setattr(cli.getpass, "getuser", lambda: "\x1b\x07")
+    assert cli._prompt_text(Console(no_color=True)) == "you> "
