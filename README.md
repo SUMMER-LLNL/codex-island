@@ -41,6 +41,7 @@ codex-island --codex-bin ... --allow-ip tools.example          # a host the oute
 codex-island --codex-bin ...                                  # interactive: Ctrl-C interrupts a turn, /quit exits
 codex-island --codex-bin ... --json "prompt" > events.jsonl    # raw notifications on stdout, like `codex exec --json`
 codex-island --codex-bin ... --plain "prompt"                  # agent messages as raw text, not formatted Markdown
+codex-island --codex-bin ... --thumbnails on "plot it"         # thumbnails of the agent's images (default: auto)
 codex-island --dry-run                                        # print the generated config.toml and sandbox-config.yaml
 codex-island --resume last "now plot it"                      # continue the latest session (or --resume sess_<id>)
 ```
@@ -48,6 +49,10 @@ codex-island --resume last "now plot it"                      # continue the lat
 Agent messages stream in as raw text while the agent writes. A completed message that uses Markdown (a
 table, a heading, a list, code, bold or a link) is then shown again, formatted, in an "assistant" panel; one
 that did not stream is shown formatted only. `--plain` keeps the raw text.
+
+Each image the agent views or generates is listed, and in terminals that draw iTerm2 inline images (iTerm2,
+WezTerm) shown as a thumbnail of at most 640x320 pixels and 256 KB. `--thumbnails on` sends them to any
+terminal, `--thumbnails off` never does; `transcript.log` lists the images without them.
 
 Defaults match `~/.codex/config.toml`, override with flags: `--base-url`,
 `--api-key-env`, `--query-param k=v`, `-m/--model`, `--effort`. Anything else in `config.toml` can be set with

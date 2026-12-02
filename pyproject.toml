@@ -18,6 +18,7 @@ dependencies = [
     "cyclopts>=4",
     "rich",
     "markdown-it-py",
+    "pillow",
     "pyyaml",
     "tomli-w",
 ]

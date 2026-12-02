@@ -33,6 +33,7 @@ from rich.rule import Rule
 from rich.text import Text
 
 from .history import InputHistory
+from .images import ImageError, image_label, inline_image, path_text, read_image, terminal_shows_images, thumbnail
 from .sandbox import (
     AUTO,
     DEVELOPER_INSTRUCTIONS,
@@ -155,6 +156,13 @@ def main(
         bool,
         Parameter(negative="", help="Show the agent's messages as raw text, without Markdown formatting"),
     ] = False,
+    thumbnails: Annotated[
+        Literal["auto", "on", "off"],
+        Parameter(
+            help="Show a thumbnail of each image the agent views or generates (iTerm2 inline images); "
+            "auto: in iTerm2 and WezTerm"
+        ),
+    ] = "auto",
     verbose: Annotated[
         bool | Literal["stderr"],
         Parameter(
@@ -255,6 +263,8 @@ def main(
                 splash=bool(verbose),
                 show_stderr=verbose == "stderr",
                 markdown=not plain,
+                thumbnails=not json_
+                and (thumbnails == "on" or (thumbnails == "auto" and terminal_shows_images())),
             )
         )
     except SessionChanged as exc:
@@ -306,6 +316,7 @@ _RESUME_OPTIONS = {
     "json_",
     "no_reasoning",
     "plain",
+    "thumbnails",
     "verbose",
     "rm",
     "dry_run",
@@ -392,6 +403,7 @@ async def _run(
     splash: bool,
     show_stderr: bool,
     markdown: bool = True,
+    thumbnails: bool = False,
 ) -> None:
     resumed = session.resuming  # before open(), which makes every session "resuming" from then on
     recorder = Recorder(
@@ -401,6 +413,8 @@ async def _run(
         show_reasoning=show_reasoning,
         verbose=splash,
         markdown=markdown,
+        thumbnails=thumbnails,
+        workspace=session.workspace,
     )
     if resumed:
         recorder.rule(f"resumed thread {session.thread_id}")
@@ -527,11 +541,6 @@ def _val(obj: Any) -> Any:
     return getattr(obj, "value", obj)
 
 
-def _path(obj: Any) -> str:
-    root = getattr(obj, "root", None)
-    return str(root if root is not None else obj or "")
-
-
 def _short(value: Any, limit: int = 600) -> str:
     text = json.dumps(jsonable(value), default=str, ensure_ascii=False)
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -547,6 +556,10 @@ class Recorder:
     heading, a list, ...) is also shown formatted, in an "assistant" panel below the text that
     streamed in as the agent wrote it; a terminal cannot reliably rewrite text that has
     scrolled. A message that did not stream is shown formatted only.
+
+    With ``thumbnails`` each image the agent views or generates is also drawn as a thumbnail,
+    as an iTerm2 inline image, on ``console`` only (never in ``transcript.log``). Relative
+    image paths are taken from ``workspace``.
     """
 
     def __init__(
@@ -558,6 +571,8 @@ class Recorder:
         show_reasoning: bool,
         verbose: bool = False,
         markdown: bool = True,
+        thumbnails: bool = False,
+        workspace: Path | None = None,
     ) -> None:
         self._events = (logs / "events.jsonl").open("a", encoding="utf-8") if logs is not None else None
         self._transcript = (logs / "transcript.log").open("a", encoding="utf-8") if logs is not None else None
@@ -570,6 +585,9 @@ class Recorder:
         self._show_reasoning = show_reasoning
         self._verbose = verbose
         self._markdown = markdown
+        #: Where thumbnails are drawn: the terminal, when images are shown.
+        self._image_console = console if thumbnails and not json_out else None
+        self._workspace = workspace
         self._streaming: dict[str, str] = {}  # item id -> "message" | "reasoning" | "command"
         self._open_line = False
 
@@ -621,6 +639,25 @@ class Recorder:
         """A divider, e.g. where a resumed session continues the transcript."""
         self._end_line()
         self._print(Rule(title, style="magenta"))
+
+    def _image(self, item: Any) -> None:
+        """An image the agent viewed or generated: a line, then its thumbnail if shown."""
+        verb, path = image_label(item) or ("viewed", "")
+        self._end_line()
+        self._print(Text(f"{'👁' if verb == 'viewed' else '🖼'} {verb} image {path}".rstrip(), style="magenta"))
+        if self._image_console is None:
+            return
+        try:
+            image = read_image(item, self._workspace)
+        except ImageError as error:
+            self._image_console.print(Text(f"   ({error})", style="dim"))
+            return
+        thumb = thumbnail(image.data) if image is not None else None
+        if thumb is None:
+            self._image_console.print(Text("   (no preview for this image)", style="dim"))
+            return
+        self._image_console.file.write(inline_image(thumb, image.name))
+        self._image_console.file.flush()
 
     # -- the one entry point ----------------------------------------------------------------
     def emit(self, n: Notification, *, logged: bool = False) -> None:
@@ -761,11 +798,10 @@ class Recorder:
                     self._print(Text("thinking: " + "\n".join(map(str, parts)), style="dim italic"))
         elif kind == "fileChange":
             self._end_line()
-            paths = ", ".join(_path(getattr(c, "path", c)) for c in getattr(item, "changes", None) or [])
+            paths = ", ".join(path_text(getattr(c, "path", c)) for c in getattr(item, "changes", None) or [])
             self._print(Text(f"✎ files: {paths} ({_val(getattr(item, 'status', ''))})", style="magenta"))
-        elif kind == "imageView":
-            self._end_line()
-            self._print(Text(f"👁 viewed image {_path(getattr(item, 'path', ''))}", style="magenta"))
+        elif kind in ("imageView", "imageGeneration"):
+            self._image(item)
         elif kind == "collabAgentToolCall":
             self._end_line()
             self._print(
