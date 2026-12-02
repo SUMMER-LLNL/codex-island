@@ -1,8 +1,8 @@
 """Run one codex turn with a time limit.
 
 Every front end does the same thing per turn: start it on the thread, read its
-notification stream, interrupt it on demand, and give up after a time limit. ``Turn``
-does that once. ``notifications()`` yields the app-server's notifications unchanged.
+notification stream, steer or interrupt it on demand, and give up after a time limit.
+``Turn`` does that once. ``notifications()`` yields the app-server's notifications unchanged.
 """
 
 from __future__ import annotations
@@ -10,12 +10,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
 from openai_codex import LocalImageInput, TextInput
 from openai_codex.types import ReasoningEffort
+
+log = logging.getLogger(__name__)
 
 
 class TurnTimeout(TimeoutError):
@@ -83,6 +86,22 @@ class Turn:
                 await stream.aclose()
             if log is not None:
                 log.close()
+
+    async def steer(self, text: str) -> bool:
+        """Send ``text`` to the running turn, as a user typing while the agent works.
+
+        Returns False, sending nothing, when no turn is running (before it starts, after it
+        ends, or if codex refuses the input); the caller can then use the text for the next turn.
+        """
+        handle = self._handle
+        if handle is None or not text.strip():
+            return False
+        try:
+            await handle.steer(text)
+        except Exception as error:  # the turn ended between the check and the call, or codex refused
+            log.debug("steer not delivered: %s", error)
+            return False
+        return True
 
     async def interrupt(self) -> None:
         """Interrupt the turn if it is running; safe to call at any time."""

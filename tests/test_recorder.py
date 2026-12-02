@@ -114,3 +114,160 @@ def test_a_failed_mcp_server_shows_its_error_and_reason(tmp_path):
     )
     expected = "⚠ MCP server example: failed 403 Forbidden (reauthenticationRequired)"
     assert styles(tmp_path, [note]) == [(expected, "yellow")]
+
+
+# ----------------------------------------------------------------------
+# AnsiRenderer: the CLI's rendering, as text for another terminal
+# ----------------------------------------------------------------------
+
+
+def test_the_ansi_renderer_matches_the_cli_and_writes_no_files(tmp_path, monkeypatch):
+    import re
+
+    from codex_island.cli import AnsiRenderer
+
+    monkeypatch.chdir(tmp_path)
+    renderer = AnsiRenderer(width=120)
+    rendered = "".join(renderer.render(note) for note in build())
+
+    assert "\x1b[" in rendered  # coloured, for a terminal
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", rendered)
+    assert plain.count("Consider the inputs.") == 1  # streamed once, as in the CLI
+    assert "$ python summarize.py" in plain
+    assert "⚙ tools.lookup → failed" in plain
+    assert list(tmp_path.iterdir()) == []  # no events.jsonl or transcript.log
+
+
+def test_the_ansi_renderer_returns_only_new_text():
+    from codex_island.cli import AnsiRenderer
+
+    renderer = AnsiRenderer()
+    first = renderer.note("one")
+    second = renderer.note("two")
+
+    assert "one" in first and "one" not in second and "two" in second
+
+
+def test_the_ansi_renderer_can_be_resized():
+    import re
+
+    from codex_island.cli import AnsiRenderer
+
+    renderer = AnsiRenderer(width=100)
+    renderer.resize(40)
+    divider = re.sub(r"\x1b\[[0-9;]*m", "", renderer.rule("x")).rstrip("\n")
+
+    assert renderer.width == 40 and len(divider) == 40
+    renderer.resize(5)
+    assert renderer.width == AnsiRenderer.MIN_WIDTH
+    renderer.resize(10**8)  # a bad width must not make every divider huge
+    assert renderer.width == AnsiRenderer.MAX_WIDTH
+
+
+# ----------------------------------------------------------------------
+# Agent messages formatted as Markdown
+# ----------------------------------------------------------------------
+
+TABLE = "Ranked:\n\n| smiles | density |\n|---|---|\n| CCO | 0.79 |\n| CCN | 0.69 |"
+
+
+def agent_message(text, item_id="m1", streamed=True):
+    notes = []
+    if streamed:
+        notes.append(n("item/agentMessage/delta", threadId=TH, turnId=T, itemId=item_id, delta=text))
+    notes.append(completed(item("agentMessage", id=item_id, text=text)))
+    return notes
+
+
+def rendered(notes, **kwargs):
+    import re
+
+    from codex_island.cli import AnsiRenderer
+
+    renderer = AnsiRenderer(width=80, **kwargs)
+    text = "".join(renderer.render(note) for note in notes)
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def test_a_streamed_table_is_shown_formatted_below_the_raw_text():
+    plain = rendered(agent_message(TABLE))
+
+    assert "| CCO | 0.79 |" in plain  # the raw text as it streamed in
+    assert "─" in plain and "assistant" in plain  # then the formatted table in its panel
+    assert any("CCO" in line and "|" not in line for line in plain.splitlines())
+
+
+def test_streamed_plain_prose_is_not_shown_twice():
+    plain = rendered(agent_message("All five candidates are valid."))
+
+    assert plain.count("All five candidates are valid.") == 1
+    assert "assistant" in plain  # the streamed line keeps its label
+    assert "╭" not in plain  # no panel
+
+
+def test_a_message_that_did_not_stream_is_formatted():
+    plain = rendered(agent_message("# Plan\n\n- rank\n- report", streamed=False))
+
+    assert "Plan" in plain and "# Plan" not in plain
+    assert "• rank" in plain or "rank" in plain
+
+
+def test_markdown_can_be_turned_off():
+    plain = rendered(agent_message(TABLE, streamed=False), markdown=False)
+
+    assert "| CCO | 0.79 |" in plain  # raw, in its panel
+    assert plain.count("CCO") == 1
+
+
+def test_streamed_markdown_is_not_formatted_when_turned_off():
+    plain = rendered(agent_message(TABLE), markdown=False)
+
+    assert plain.count("CCO") == 1  # raw only, no formatted copy
+
+
+@pytest.mark.parametrize(
+    "text, formatted",
+    [
+        ("All five candidates are valid.", False),
+        ("Line one\nline two, a - b and 1/2.", False),
+        ("| smiles | density |\n|---|---|\n| CCO | 0.79 |", True),
+        ("smiles | density\n--- | ---\nCCO | 0.79", True),  # a table without outer pipes
+        ("# Plan", True),
+        ("- rank\n- report", True),
+        ("1. rank", True),
+        ("Use `rank.py` next.", True),  # inline code
+        ("> quoted", True),
+        ("**bold** text", True),
+        ("see [docs](http://docs.example)", True),
+        ("```\nx = 1\n```", True),
+    ],
+)
+def test_markdown_is_recognised_as_rich_renders_it(text, formatted):
+    from codex_island.cli import _looks_like_markdown
+
+    assert _looks_like_markdown(text) is formatted
+
+
+def test_the_markdown_parser_is_built_once():
+    from codex_island.cli import _markdown_parser
+
+    assert _markdown_parser() is _markdown_parser()
+
+
+def test_the_prompt_names_the_user(monkeypatch):
+    from codex_island import cli
+
+    monkeypatch.setattr(cli.getpass, "getuser", lambda: "ada")
+    assert cli._prompt_text(Console(no_color=True)) == "ada> "
+
+
+def test_the_prompt_says_you_without_a_login_name(monkeypatch):
+    from codex_island import cli
+
+    def no_user():
+        raise OSError("no login name")
+
+    monkeypatch.setattr(cli.getpass, "getuser", no_user)
+    assert cli._prompt_text(Console(no_color=True)) == "you> "
+    monkeypatch.setattr(cli.getpass, "getuser", lambda: "\x1b\x07")
+    assert cli._prompt_text(Console(no_color=True)) == "you> "

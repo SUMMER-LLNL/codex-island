@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
+import getpass
 import inspect
+import io
 import json
 import os
 import queue
@@ -19,15 +22,18 @@ from typing import Annotated, Any, Literal
 
 import openai_codex
 from cyclopts import App, Parameter
+from markdown_it import MarkdownIt
 from openai_codex.generated.v2_all import McpServerStartupState, McpToolCallStatus
 from openai_codex.models import Notification
 from openai_codex.types import ReasoningEffort, SandboxMode, TurnStatus
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.text import Text
 
 from .history import InputHistory
+from .images import ImageError, image_label, inline_image, path_text, read_image, terminal_shows_images, thumbnail
 from .sandbox import (
     AUTO,
     DEVELOPER_INSTRUCTIONS,
@@ -146,6 +152,17 @@ def main(
         ),
     ] = False,
     no_reasoning: Annotated[bool, Parameter(negative="", help="Hide reasoning summaries")] = False,
+    plain: Annotated[
+        bool,
+        Parameter(negative="", help="Show the agent's messages as raw text, without Markdown formatting"),
+    ] = False,
+    thumbnails: Annotated[
+        Literal["auto", "on", "off"],
+        Parameter(
+            help="Show a thumbnail of each image the agent views or generates (iTerm2 inline images); "
+            "auto: in iTerm2 and WezTerm"
+        ),
+    ] = "auto",
     verbose: Annotated[
         bool | Literal["stderr"],
         Parameter(
@@ -245,6 +262,9 @@ def main(
                 not no_reasoning,
                 splash=bool(verbose),
                 show_stderr=verbose == "stderr",
+                markdown=not plain,
+                thumbnails=not json_
+                and (thumbnails == "on" or (thumbnails == "auto" and terminal_shows_images())),
             )
         )
     except SessionChanged as exc:
@@ -295,6 +315,8 @@ _RESUME_OPTIONS = {
     "timeout",
     "json_",
     "no_reasoning",
+    "plain",
+    "thumbnails",
     "verbose",
     "rm",
     "dry_run",
@@ -380,9 +402,20 @@ async def _run(
     *,
     splash: bool,
     show_stderr: bool,
+    markdown: bool = True,
+    thumbnails: bool = False,
 ) -> None:
     resumed = session.resuming  # before open(), which makes every session "resuming" from then on
-    recorder = Recorder(session.logs, console, json_out=json_out, show_reasoning=show_reasoning, verbose=splash)
+    recorder = Recorder(
+        session.logs,
+        console,
+        json_out=json_out,
+        show_reasoning=show_reasoning,
+        verbose=splash,
+        markdown=markdown,
+        thumbnails=thumbnails,
+        workspace=session.workspace,
+    )
     if resumed:
         recorder.rule(f"resumed thread {session.thread_id}")
     # The tap runs on the SDK's stderr thread; lines wait here until the main loop prints them.
@@ -483,10 +516,20 @@ async def _run(
 
 
 def _prompt_text(console: Console) -> str:
-    """The ``you>`` prompt as plain text with ANSI color codes when the console has color."""
+    """The ``<username>>`` prompt (``you>`` when the user is unknown) as plain text with
+    ANSI color codes when the console has color."""
     with console.capture() as captured:
-        console.print("[bold blue]you>[/bold blue] ", end="")
+        console.print(Text(f"{_prompt_name()}>", style="bold blue"), " ", end="", sep="")
     return captured.get()
+
+
+def _prompt_name() -> str:
+    """The user's login name for the input prompt, or ``you`` when it cannot be found."""
+    try:
+        name = getpass.getuser()
+    except Exception:  # no login name in the environment or the password database
+        return "you"
+    return "".join(c for c in name if c.isprintable()) or "you"
 
 
 # --------------------------------------------------------------------------------------
@@ -498,43 +541,62 @@ def _val(obj: Any) -> Any:
     return getattr(obj, "value", obj)
 
 
-def _path(obj: Any) -> str:
-    root = getattr(obj, "root", None)
-    return str(root if root is not None else obj or "")
-
-
 def _short(value: Any, limit: int = 600) -> str:
     text = json.dumps(jsonable(value), default=str, ensure_ascii=False)
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 class Recorder:
-    """Writes every notification to ``events.jsonl`` and renders it to the terminal + ``transcript.log``."""
+    """Writes every notification to ``events.jsonl`` and renders it to the terminal + ``transcript.log``.
+
+    With ``logs=None`` nothing is written to disk and notifications are only rendered to
+    ``console``: for a caller that logs the session itself (see ``AnsiRenderer``).
+
+    With ``markdown`` (the default) a completed agent message that uses Markdown (a table, a
+    heading, a list, ...) is also shown formatted, in an "assistant" panel below the text that
+    streamed in as the agent wrote it; a terminal cannot reliably rewrite text that has
+    scrolled. A message that did not stream is shown formatted only.
+
+    With ``thumbnails`` each image the agent views or generates is also drawn as a thumbnail,
+    as an iTerm2 inline image, on ``console`` only (never in ``transcript.log``). Relative
+    image paths are taken from ``workspace``.
+    """
 
     def __init__(
         self,
-        logs: Path,
+        logs: Path | None,
         console: Console,
         *,
         json_out: bool,
         show_reasoning: bool,
         verbose: bool = False,
+        markdown: bool = True,
+        thumbnails: bool = False,
+        workspace: Path | None = None,
     ) -> None:
-        self._events = (logs / "events.jsonl").open("a", encoding="utf-8")
-        self._transcript = (logs / "transcript.log").open("a", encoding="utf-8")
-        self._consoles = [Console(file=self._transcript, force_terminal=False, no_color=True, width=120)]
+        self._events = (logs / "events.jsonl").open("a", encoding="utf-8") if logs is not None else None
+        self._transcript = (logs / "transcript.log").open("a", encoding="utf-8") if logs is not None else None
+        self._consoles = []
+        if self._transcript is not None:
+            self._consoles.append(Console(file=self._transcript, force_terminal=False, no_color=True, width=120))
         if not json_out:
             self._consoles.append(console)
         self._json_out = json_out
         self._show_reasoning = show_reasoning
         self._verbose = verbose
+        self._markdown = markdown
+        #: Where thumbnails are drawn: the terminal, when images are shown.
+        self._image_console = console if thumbnails and not json_out else None
+        self._workspace = workspace
         self._streaming: dict[str, str] = {}  # item id -> "message" | "reasoning" | "command"
         self._open_line = False
 
     def close(self) -> None:
         self._end_line()
-        self._events.close()
-        self._transcript.close()
+        if self._events is not None:
+            self._events.close()
+        if self._transcript is not None:
+            self._transcript.close()
 
     # -- output helpers ------------------------------------------------------------------
     def _print(self, *args: Any, **kw: Any) -> None:
@@ -578,11 +640,30 @@ class Recorder:
         self._end_line()
         self._print(Rule(title, style="magenta"))
 
+    def _image(self, item: Any) -> None:
+        """An image the agent viewed or generated: a line, then its thumbnail if shown."""
+        verb, path = image_label(item) or ("viewed", "")
+        self._end_line()
+        self._print(Text(f"{'👁' if verb == 'viewed' else '🖼'} {verb} image {path}".rstrip(), style="magenta"))
+        if self._image_console is None:
+            return
+        try:
+            image = read_image(item, self._workspace)
+        except ImageError as error:
+            self._image_console.print(Text(f"   ({error})", style="dim"))
+            return
+        thumb = thumbnail(image.data) if image is not None else None
+        if thumb is None:
+            self._image_console.print(Text("   (no preview for this image)", style="dim"))
+            return
+        self._image_console.file.write(inline_image(thumb, image.name))
+        self._image_console.file.flush()
+
     # -- the one entry point ----------------------------------------------------------------
     def emit(self, n: Notification, *, logged: bool = False) -> None:
         """Record and render ``n``; ``logged`` if it is already in ``events.jsonl``."""
         record = {"method": n.method, "payload": jsonable(n.payload)}
-        if not logged:
+        if not logged and self._events is not None:
             self._events.write(json.dumps(record, default=str) + "\n")
             self._events.flush()
         if self._json_out:
@@ -691,13 +772,16 @@ class Recorder:
         elif not completed:
             return
         elif kind == "agentMessage":
-            if self._streamed(item_id, "message"):
+            text = item.text or ""
+            streamed = self._streamed(item_id, "message")
+            if streamed:
                 self._end_line()
-            else:
+            formatted = self._markdown and _looks_like_markdown(text)
+            if not streamed or formatted:  # a streamed plain message is already on screen
                 phase = _val(getattr(item, "phase", None))
                 self._print(
                     Panel(
-                        Text(item.text or ""),
+                        Markdown(text) if self._markdown else Text(text),
                         title=f"assistant{f' [{phase}]' if phase else ''}",
                         border_style="green",
                     )
@@ -714,11 +798,10 @@ class Recorder:
                     self._print(Text("thinking: " + "\n".join(map(str, parts)), style="dim italic"))
         elif kind == "fileChange":
             self._end_line()
-            paths = ", ".join(_path(getattr(c, "path", c)) for c in getattr(item, "changes", None) or [])
+            paths = ", ".join(path_text(getattr(c, "path", c)) for c in getattr(item, "changes", None) or [])
             self._print(Text(f"✎ files: {paths} ({_val(getattr(item, 'status', ''))})", style="magenta"))
-        elif kind == "imageView":
-            self._end_line()
-            self._print(Text(f"👁 viewed image {_path(getattr(item, 'path', ''))}", style="magenta"))
+        elif kind in ("imageView", "imageGeneration"):
+            self._image(item)
         elif kind == "collabAgentToolCall":
             self._end_line()
             self._print(
@@ -729,6 +812,85 @@ class Recorder:
             )
         elif kind == "webSearch":
             self.note(f"web search attempted: {getattr(item, 'query', '')}")
+
+
+#: Markdown token types that format as the text already reads: paragraphs of plain text and
+#: line breaks. Any other token (a table, heading, list, code, emphasis, link, quote, ...)
+#: makes the formatted message look different.
+_PLAIN_TOKENS = frozenset({"paragraph_open", "paragraph_close", "inline", "text", "softbreak", "hardbreak"})
+
+
+@functools.cache
+def _markdown_parser() -> MarkdownIt:
+    """The parser rich renders Markdown with (CommonMark plus tables), built on first use."""
+    return MarkdownIt("commonmark").enable("table")
+
+
+def _looks_like_markdown(text: str) -> bool:
+    """Whether formatting ``text`` as Markdown would change how it looks."""
+    for token in _markdown_parser().parse(text):
+        if token.type not in _PLAIN_TOKENS:
+            return True
+        if any(child.type not in _PLAIN_TOKENS for child in token.children or []):
+            return True
+    return False
+
+
+class AnsiRenderer:
+    """Renders notifications as the CLI shows them, returned as ANSI text instead of printed.
+
+    For a front end that draws its own terminal (a browser terminal, for instance) over a
+    session it already logs: nothing is written to disk. ``render`` keeps the CLI's state
+    across calls, so streamed deltas and their completions are shown once, as in the CLI.
+    """
+
+    #: Narrowest and widest width ``resize`` accepts: dividers and wrapping need some room,
+    #: and a divider is as wide as the console, so the width also bounds its memory.
+    MIN_WIDTH = 20
+    MAX_WIDTH = 500
+
+    def __init__(self, *, width: int = 100, show_reasoning: bool = True, markdown: bool = True) -> None:
+        self._buffer = io.StringIO()
+        self._console = Console(
+            file=self._buffer,
+            force_terminal=True,
+            color_system="standard",
+            width=width,
+            legacy_windows=False,
+        )
+        self._recorder = Recorder(
+            None, self._console, json_out=False, show_reasoning=show_reasoning, markdown=markdown
+        )
+
+    @property
+    def width(self) -> int:
+        return self._console.width
+
+    def resize(self, width: int) -> None:
+        """Render at ``width`` columns from now on (text already rendered keeps its width),
+        kept between ``MIN_WIDTH`` and ``MAX_WIDTH``."""
+        self._console.width = min(self.MAX_WIDTH, max(self.MIN_WIDTH, int(width)))
+
+    def _take(self) -> str:
+        text = self._buffer.getvalue()
+        self._buffer.seek(0)
+        self._buffer.truncate()
+        return text
+
+    def render(self, notification: Notification) -> str:
+        """The ANSI text the CLI would print for ``notification`` (may be empty)."""
+        self._recorder.emit(notification, logged=True)
+        return self._take()
+
+    def note(self, text: str) -> str:
+        """A yellow note line, as the CLI prints warnings."""
+        self._recorder.note(text)
+        return self._take()
+
+    def rule(self, title: str) -> str:
+        """A divider line, as the CLI marks a resumed thread."""
+        self._recorder.rule(title)
+        return self._take()
 
 
 @app.command(name="venv-mounts")
