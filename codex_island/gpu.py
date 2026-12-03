@@ -13,12 +13,14 @@ through codex's fresh ``/dev``. Under ``danger-full-access`` codex runs no bwrap
 shim is unused.
 
 This relies on codex internals (bwrap from PATH, a literal ``--dev /dev``), checked
-with codex 0.169. When a later codex stops matching, the shim warns on stderr and runs
-the command unchanged, so GPU access fails rather than the command.
+with codex 0.169. When a later codex stops matching, the shim warns on the command's
+stderr (the agent sees it) and runs the command unchanged, so GPU access fails rather
+than the command.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 #: Directory (in the session root) holding the shim; mounted read-only, never writable.
@@ -74,6 +76,54 @@ if [ "$seen" = 0 ] && [ -n "$devices" ]; then
 fi
 exec "$real" "$@"
 """
+
+
+#: Environment variables that select the GPUs a job may use (set by Slurm, Flux or the user).
+#: codex's ``inherit = "core"`` drops them, so a GPU session passes them on explicitly.
+GPU_SELECTION_VARIABLES = [
+    "ROCR_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "CUDA_VISIBLE_DEVICES",
+    "NVIDIA_VISIBLE_DEVICES",
+]
+
+#: Variables naming a GPU toolkit's install prefix: their ``bin`` goes on the agent's PATH.
+TOOLKIT_HOME_VARIABLES = ["ROCM_PATH", "ROCM_HOME", "HIP_PATH", "CUDA_HOME", "CUDA_PATH"]
+#: PATH entries kept for the agent: names of GPU toolkit directories (ROCm, HIP, CUDA, NVIDIA HPC SDK).
+_TOOLKIT_PATH_MARKERS = ("rocm", "hip", "cuda", "nvidia", "nvhpc", "hpc_sdk")
+
+#: Device nodes that show a usable GPU: AMD's compute interface and render nodes, or NVIDIA's.
+GPU_DEVICE_PROBES = ["kfd", "dri/renderD*", "nvidia[0-9]*"]
+
+
+def gpu_selection_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """The GPU selection variables set in ``environ``, to pass to the agent's commands."""
+    return {name: environ[name] for name in GPU_SELECTION_VARIABLES if name in environ}
+
+
+def toolkit_path(environ: Mapping[str, str]) -> list[str]:
+    """Directories with GPU tools (rocminfo, rocm-smi, nvidia-smi, hipcc, nvcc) for the agent's PATH:
+    ``<home>/bin`` for each toolkit home variable set, then the launching PATH's ``bin``
+    directories under a toolkit-named prefix, in their order. Nonexistent ones are skipped."""
+    homes = [str(Path(environ[v]) / "bin") for v in TOOLKIT_HOME_VARIABLES if environ.get(v)]
+    path = [d for d in environ.get("PATH", "").split(":") if _names_a_toolkit(d)]
+    return [d for d in dict.fromkeys([*homes, *path]) if d and Path(d).is_dir()]
+
+
+def _names_a_toolkit(directory: str) -> bool:
+    """A ``bin`` directory with a toolkit-named directory among the four above it:
+    /opt/rocm-X.Y.Z/bin, /opt/rocm/llvm/bin, /usr/tce/packages/cuda/cuda-X.Y.Z/bin,
+    /opt/nvidia/hpc_sdk/Linux_x86_64/X.Y/compilers/bin."""
+    parts = Path(directory).parts
+    if len(parts) < 2 or parts[-1] != "bin":
+        return False
+    return any(m in part.lower() for part in parts[-5:-1] for m in _TOOLKIT_PATH_MARKERS)
+
+
+def visible_gpu_devices(dev: Path = Path("/dev")) -> list[str]:
+    """The GPU device nodes present under ``dev`` (``GPU_DEVICE_PROBES``), as paths relative to it."""
+    return sorted({str(p.relative_to(dev)) for pattern in GPU_DEVICE_PROBES for p in dev.glob(pattern)})
 
 
 def shim_script(dev: Path = Path("/dev")) -> str:

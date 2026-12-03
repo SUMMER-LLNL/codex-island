@@ -11,6 +11,7 @@ import getpass
 import inspect
 import io
 import json
+import logging
 import os
 import queue
 import shlex
@@ -36,6 +37,7 @@ from .history import InputHistory
 from .images import ImageError, image_label, inline_image, path_text, read_image, terminal_shows_images, thumbnail
 from .sandbox import (
     DEVELOPER_INSTRUCTIONS,
+    NO_GPU_WARNING,
     Session,
     SessionChanged,
     SessionSpec,
@@ -307,6 +309,15 @@ def main(
                 )  # one line, so it copies and pastes whole
 
 
+def _drop_logged(logger: logging.Logger, message: str) -> None:
+    """Filter ``message`` out of ``logger``'s records (once per logger, however often called)."""
+    if not any(getattr(f, "message", None) == message for f in logger.filters):
+        drop = logging.Filter()
+        drop.message = message  # type: ignore[attr-defined]
+        drop.filter = lambda record: record.getMessage() != message  # type: ignore[method-assign]
+        logger.addFilter(drop)
+
+
 def _confirm_unsandboxed(console: Console, warning: str) -> bool:
     """Ask on the terminal whether to run unconfined; no terminal to ask on means no."""
     if not sys.stdin.isatty():
@@ -460,12 +471,16 @@ async def _run(
     stderr_lines: queue.SimpleQueue[str] = queue.SimpleQueue()
     # Likewise notifications sent outside turns (MCP server start-up, ...); the session logs them.
     thread_events: queue.SimpleQueue[Notification] = queue.SimpleQueue()
+    # The CLI shows the no-GPU warning itself (below); keep the logged copy from doubling it.
+    _drop_logged(logging.getLogger("codex_island.sandbox"), NO_GPU_WARNING)
     codex, thread = await session.open(
         on_stderr=stderr_lines.put if show_stderr else None,
         on_notification=thread_events.put,
         allow_unsandboxed=allow_unsandboxed,
         confirm_unsandboxed=lambda warning: _confirm_unsandboxed(console, warning),
     )
+    if session.spec.gpu and not session.gpu_devices:  # shown here, with the transcript
+        console.print(Text("warning: ", style="bold red") + Text(NO_GPU_WARNING), soft_wrap=True)
     if splash:
         # Older app-servers send no serverInfo; the SDK then reconstructs it from the userAgent
         # string, leaving platform/terminal noise after the version number - keep the first token.
@@ -478,6 +493,8 @@ async def _run(
         body.append(f"thread:    {thread.id}{' (resumed)' if resumed else ''}\n", style="dim")
         outer = f" (inside {session.outer_sandbox})" if session.outer_sandbox else ""
         body.append(f"sandbox:   {_val(session.sandbox_mode)}{outer}", style="dim")
+        if session.spec.gpu:
+            body.append(f"\ngpus:      {', '.join(session.gpu_devices) or 'none visible'}", style="dim")
         console.print(Panel(body, expand=False, border_style="dim"))
     active: dict[str, Any] = {}
     loop = asyncio.get_running_loop()

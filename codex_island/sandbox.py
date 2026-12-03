@@ -43,7 +43,7 @@ from openai_codex.api import AsyncThread
 from openai_codex.types import ReasoningEffort, ReasoningSummary, SandboxMode
 
 from . import __version__
-from .gpu import SHIM_DIR, write_shim
+from .gpu import SHIM_DIR, gpu_selection_env, toolkit_path, visible_gpu_devices, write_shim
 from .notifications import EVENTS_LOG, NotificationLog, watch_notifications
 from .outer_sandbox import outer_sandbox_engine
 from .skills import SkillSpec, install_skills, resolve_skills
@@ -67,6 +67,13 @@ LAST_SESSION = "last"
 
 class SessionChanged(RuntimeError):
     """A session cannot be resumed: its binary, sandbox or config differs from its first launch."""
+
+
+#: Logged (and shown by the CLI) when a gpu session starts with no GPU device visible.
+NO_GPU_WARNING = (
+    "--gpu is set, but no GPU device (/dev/kfd, /dev/dri/renderD*, /dev/nvidia*) is visible: not on "
+    "this node or allocation, or not exposed by the outer sandbox; the agent's commands will have no GPU"
+)
 
 
 class UnsandboxedRefused(RuntimeError):
@@ -156,6 +163,10 @@ class Session:
     notification_log: NotificationLog | None = None
     sandbox_mode: SandboxMode | None = None  # codex's sandbox mode in effect; set by open()
     outer_sandbox: str | None = None  # the outer sandbox engine found by open(), if any
+    #: With gpu: the PATH, toolkit homes and GPU selection variables of the launch (codex-island's
+    #: environment plus open()'s env), set by open(); empty means os.environ. Never recorded.
+    gpu_environ: dict[str, str] = field(default_factory=dict)
+    gpu_devices: list[str] = field(default_factory=list)  # GPU nodes visible at launch; set by open()
     #: The codex-island command line that created the session (set by the CLI); None when
     #: a library (not the CLI) opens it. Recorded in logs/session.json.
     invocation: list[str] | None = None
@@ -261,20 +272,22 @@ class Session:
 
         With ``gpu``, the bwrap shim's directory comes first: codex looks ``bwrap`` up on this
         PATH (the shell's, not the app-server's), so without it the shim is never run. Then
-        the mounted venv's ``bin``, any directories the detected outer sandbox provides
-        (``OUTER_SANDBOX_PATHS``), and the system ones. An explicit
-        ``shell_environment_policy.set.PATH`` in ``extra_config`` is the caller's and wins,
-        except that the shim is still put in front of it.
+        the mounted venv's ``bin``; with ``gpu``, the launch's GPU toolkit directories
+        (``gpu.toolkit_path``: rocminfo, rocm-smi, nvidia-smi, ...); any directories the
+        detected outer sandbox provides (``OUTER_SANDBOX_PATHS``); and the system ones. An
+        explicit ``shell_environment_policy.set.PATH`` in ``extra_config`` is the caller's and
+        wins, except that the shim is still put in front of it.
         """
         shim = [str(self.bwrap_shim.parent)] if self.spec.gpu else []
         explicit = _explicit_path(self.spec.extra_config)
         if explicit is not None:
             return ":".join([*shim, str(explicit)]) if shim else None
         venv = [str(self.venv_real / "bin")] if self.venv_real is not None else []
+        tools = toolkit_path(self.gpu_environ or os.environ) if self.spec.gpu else []
         outer = OUTER_SANDBOX_PATHS.get(self.outer_sandbox or "", [])
         if not shim and not venv and not outer:
             return None  # nothing to add: codex's inherited PATH stands
-        return ":".join(dict.fromkeys([*shim, *venv, *outer, *_SYSTEM_PATH]))
+        return ":".join(dict.fromkeys([*shim, *venv, *tools, *outer, *_SYSTEM_PATH]))
 
     def sandbox_yaml(self) -> dict[str, Any]:
         """The outer sandbox policy: ``mounts.paths`` entries prefixed ``ro:``, ``rw:`` or ``tmpfs:``,
@@ -397,12 +410,20 @@ class Session:
         resumes included, before any thread starts) raises ``UnsandboxedRefused`` unless
         ``allow_unsandboxed`` is set or ``confirm_unsandboxed(UNSANDBOXED_WARNING)`` returns True.
 
+        With ``gpu``, the agent's commands also get the launch's GPU selection variables
+        (``ROCR_VISIBLE_DEVICES``, ``CUDA_VISIBLE_DEVICES``, ...; from ``env``, else this
+        process) and GPU toolkit directories on PATH, applied per launch and never written to
+        ``config.toml``, so a resume under a new allocation gets that allocation's GPUs. A warning
+        is logged when no GPU device is visible (``gpu_devices`` lists those found).
+
         Call ``close_logs`` after closing codex.
         """
         if not (env or {}).get(self.spec.api_key_env) and not os.environ.get(self.spec.api_key_env):
             raise RuntimeError(f"model API key missing: export {self.spec.api_key_env}")
         if self.resuming:
             self.verify()
+        if self.spec.gpu:
+            self._check_gpus(env)
         codex = AsyncCodex(config=self.codex_config(env))
         await codex.__aenter__()
         # From here on, any failure must stop the app-server and close the log.
@@ -455,6 +476,34 @@ class Session:
             raise
         return codex, thread
 
+    def _check_gpus(self, env: dict[str, str] | None) -> None:
+        """Take the launch's GPU environment and warn when no GPU device is visible.
+
+        codex-island and the app-server share the outer sandbox's /dev, so a GPU missing here
+        is missing for the agent too: not on this node or allocation, or not exposed by the sandbox.
+        """
+        merged = {**os.environ, **(env or {})}
+        keep = {"PATH", "ROCM_PATH", "ROCM_HOME", "HIP_PATH", "CUDA_HOME", "CUDA_PATH"}
+        self.gpu_environ = {k: v for k, v in merged.items() if k in keep} | gpu_selection_env(merged)
+        self.gpu_devices = visible_gpu_devices()
+        if not self.gpu_devices:
+            log.warning(NO_GPU_WARNING)
+        else:
+            log.info("--gpu: devices %s", ", ".join(self.gpu_devices))
+
+    def launch_overrides(self) -> dict[str, Any]:
+        """The config codex-island applies per launch on top of ``config.toml`` (thread start
+        and resume): the agent's PATH when it depends on the launch (an outer sandbox's
+        directories, or the GPU shim and toolkits), and the GPU selection variables."""
+        env: dict[str, str] = {}
+        if OUTER_SANDBOX_PATHS.get(self.outer_sandbox or "") or self.spec.gpu:
+            path = self.agent_path()
+            if path is not None:
+                env["PATH"] = path
+        if self.spec.gpu:
+            env.update(gpu_selection_env(self.gpu_environ or os.environ))
+        return {"shell_environment_policy": {"set": env}} if env else {}
+
     def _thread_settings(
         self,
         codex: AsyncCodex,
@@ -464,10 +513,10 @@ class Session:
         """Settle what depends on the outer sandbox; the thread arguments that apply it.
 
         Runs after the handshake, when a wrapper has exec'd its engine (see outer_sandbox).
-        Inside an engine with extra directories (``OUTER_SANDBOX_PATHS``), the agent's PATH,
-        since ``config.toml`` was written before the engine was known. The engine is recorded
-        at the first launch. A resume re-detects it only to refuse a different one, and always
-        applies the recorded PATH. ``danger-full-access`` without an engine needs consent
+        The per-launch overrides (``launch_overrides``): the agent's PATH, which depends on
+        the engine and with ``gpu`` on the launch's toolkits, and the GPU selection variables.
+        The engine is recorded at the first launch. A resume re-detects it only to refuse a
+        different one. ``danger-full-access`` without an engine needs consent
         (see ``open``); the mode itself is in ``config.toml``.
         """
         engine = outer_sandbox_engine(codex)
@@ -487,12 +536,8 @@ class Session:
                     f"{UNSANDBOXED_WARNING}; refusing to start (confirm, or pass --dangerously-allow-unsandboxed)"
                 )
             log.warning("%s; running anyway", UNSANDBOXED_WARNING)
-        arguments: dict[str, Any] = {}
-        if OUTER_SANDBOX_PATHS.get(self.outer_sandbox or "") or self.spec.gpu:
-            path = self.agent_path()
-            if path is not None:
-                arguments["config"] = {"shell_environment_policy": {"set": {"PATH": path}}}
-        return arguments
+        overrides = self.launch_overrides()
+        return {"config": overrides} if overrides else {}
 
     def _write_config(self) -> None:
         """Write ``codex_home/config.toml``; at launch again, with the PATH of the detected engine.
@@ -557,6 +602,7 @@ class Session:
                     "invocation": self.invocation,
                     "codex_version": codex_version,
                     "effort": self.spec.effort.value,
+                    **({"gpu_devices": self.gpu_devices} if self.spec.gpu else {}),
                 },
             ]
         else:
@@ -578,6 +624,7 @@ class Session:
                 "outer_sandbox": self.outer_sandbox,
                 "mount_venv": str(self.venv_real) if self.venv_real else None,
                 "gpu": self.spec.gpu,
+                "gpu_devices": self.gpu_devices if self.spec.gpu else None,
                 "spec": spec_to_json(self.spec),
                 "digests": self._digests(),
             }

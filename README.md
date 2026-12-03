@@ -126,18 +126,34 @@ never recorded: a resume of such a session asks again (or needs the flag again).
 
 Blackhole exposes the node's GPU devices, but codex's `workspace-write` and `read-only` sandboxes run each
 command under bubblewrap with a fresh, minimal `/dev`, and no codex setting adds device nodes
-(`writable_roots` binds paths `nodev`: they appear but cannot be opened). With `--gpu`, codex-island writes a shim to `bwrap-shim/bwrap` in the session root, mounts it
-read-only and puts it first on the app-server's PATH, where codex looks for `bwrap`. The shim re-execs the
-real `bwrap` with `--dev-bind-try` for each GPU node right after codex's `--dev /dev`, so the agent's
-commands can open the GPUs. Its sha256 is recorded with the other digests and checked on resume.
+(`writable_roots` binds paths `nodev`: they appear but cannot be opened). With `--gpu`, codex-island writes a
+shim to `bwrap-shim/bwrap` in the session root, mounts it read-only and puts it first on the agent's PATH
+(`shell_environment_policy.set.PATH`), where codex looks for `bwrap`. The shim re-execs the real `bwrap`
+with `--dev-bind-try` for each GPU node right after codex's `--dev /dev`, so the agent's commands can open
+the GPUs. Its sha256 is recorded with the other digests and checked on resume.
+
+At every launch, resumes included, `--gpu` also gives the agent's commands:
+
+- the GPU selection of the job: `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`,
+  `CUDA_VISIBLE_DEVICES` and `NVIDIA_VISIBLE_DEVICES`, as set where codex-island runs (codex's
+  `inherit = "core"` would drop them), so the agent uses only the GPUs the allocation was given;
+- the GPU tools: `$ROCM_PATH/bin` (also `ROCM_HOME`, `HIP_PATH`, `CUDA_HOME`, `CUDA_PATH`) and every directory
+  on the launching PATH whose name contains `rocm`, `hip`, `cuda`, `nvidia` or `nvhpc`, after the venv and
+  before the system directories (`module load rocm` first, so `rocminfo`, `rocm-smi` and `hipcc` are found).
+
+These are passed with the thread's per-launch config, never written to `config.toml`, so a resume under a new
+allocation gets that allocation's GPUs. At start-up codex-island checks that a GPU device (`/dev/kfd`,
+`/dev/dri/renderD*` or `/dev/nvidia*`) is visible and warns if none is; `-v` shows the ones found, and
+`logs/session.json` records them for each launch.
 
 Under `danger-full-access` codex runs no bubblewrap and the shim goes unused; the GPUs blackhole exposes are
 reachable as is.
 
 The shim depends on codex internals: it finds `bwrap` on PATH and passes `--dev /dev` (checked with codex
-0.169). If a later codex stops passing `--dev`, the shim writes a warning to the app-server's stderr
-(`logs/app-server.stderr.log`) and runs the command unchanged, so the GPUs are missing rather than the
-command failing.
+0.169). If a later codex stops passing `--dev`, the shim writes a warning to the command's stderr, which the
+agent sees in its output, and runs the command unchanged, so the GPUs are missing rather than the command
+failing. `tests/test_gpu.py` has an integration test that runs a real codex binary's sandbox and checks that
+a GPU device and the selection variables arrive; it runs where a GPU and codex are available.
 
 ### Venv mounts for your own sandboxes
 
