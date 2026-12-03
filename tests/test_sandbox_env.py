@@ -615,6 +615,7 @@ def test_the_cli_defaults_to_workspace_write(tmp_path, monkeypatch, capsys):
     assert "codex sandbox: workspace-write" in out and 'sandbox_mode = "workspace-write"' in out
     assert 'model_reasoning_effort = "low"' in out
 
+
 # ----------------------------------------------------------------------
 # danger-full-access without an outer sandbox needs consent
 # ----------------------------------------------------------------------

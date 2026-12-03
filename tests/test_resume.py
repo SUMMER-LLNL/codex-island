@@ -369,7 +369,6 @@ def test_no_exit_hint_before_a_thread_exists(tmp_path):
     assert _resume_command(session, tmp_path) is None
 
 
-
 async def test_a_resume_asks_for_consent_again(tmp_path, monkeypatch):
     """Consent to run unconfined is never recorded: every launch needs it anew."""
     from codex_island.sandbox import UnsandboxedRefused

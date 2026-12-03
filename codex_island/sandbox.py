@@ -251,22 +251,30 @@ class Session:
                 }
             )
         config["sandbox_mode"] = s.codex_sandbox.value
-        return deep_merge(config, s.extra_config)
+        config = deep_merge(config, s.extra_config)
+        if s.gpu and path is not None:  # the shim stays in front of an explicit PATH too
+            config["shell_environment_policy"]["set"]["PATH"] = path
+        return config
 
     def agent_path(self) -> str | None:
         """The PATH codex-island gives the agent's shell, or None to inherit codex's.
 
-        The mounted venv's ``bin`` comes first, then any directories the detected outer
-        sandbox provides (``OUTER_SANDBOX_PATHS``), then the system ones. An explicit
-        ``shell_environment_policy.set.PATH`` in ``extra_config`` is the caller's and wins.
+        With ``gpu``, the bwrap shim's directory comes first: codex looks ``bwrap`` up on this
+        PATH (the shell's, not the app-server's), so without it the shim is never run. Then
+        the mounted venv's ``bin``, any directories the detected outer sandbox provides
+        (``OUTER_SANDBOX_PATHS``), and the system ones. An explicit
+        ``shell_environment_policy.set.PATH`` in ``extra_config`` is the caller's and wins,
+        except that the shim is still put in front of it.
         """
-        if _explicit_path(self.spec.extra_config) is not None:
-            return None
+        shim = [str(self.bwrap_shim.parent)] if self.spec.gpu else []
+        explicit = _explicit_path(self.spec.extra_config)
+        if explicit is not None:
+            return ":".join([*shim, str(explicit)]) if shim else None
         venv = [str(self.venv_real / "bin")] if self.venv_real is not None else []
         outer = OUTER_SANDBOX_PATHS.get(self.outer_sandbox or "", [])
-        if not venv and not outer:
+        if not shim and not venv and not outer:
             return None  # nothing to add: codex's inherited PATH stands
-        return ":".join(dict.fromkeys([*venv, *outer, *_SYSTEM_PATH]))
+        return ":".join(dict.fromkeys([*shim, *venv, *outer, *_SYSTEM_PATH]))
 
     def sandbox_yaml(self) -> dict[str, Any]:
         """The outer sandbox policy: ``mounts.paths`` entries prefixed ``ro:``, ``rw:`` or ``tmpfs:``,
@@ -314,7 +322,7 @@ class Session:
             "TMPDIR": str(self.tmp),
             "RUST_LOG": "warn",
         }
-        if self.spec.gpu:  # codex finds bwrap on its PATH: the shim must come first
+        if self.spec.gpu:  # also first on the app-server's own PATH, for codex versions that use it
             inherited = (env or {}).get("PATH") or os.environ.get("PATH") or ":".join(_SYSTEM_PATH)
             base["PATH"] = f"{self.bwrap_shim.parent}:{inherited}"
         return CodexConfig(
@@ -480,7 +488,7 @@ class Session:
                 )
             log.warning("%s; running anyway", UNSANDBOXED_WARNING)
         arguments: dict[str, Any] = {}
-        if OUTER_SANDBOX_PATHS.get(self.outer_sandbox or ""):
+        if OUTER_SANDBOX_PATHS.get(self.outer_sandbox or "") or self.spec.gpu:
             path = self.agent_path()
             if path is not None:
                 arguments["config"] = {"shell_environment_policy": {"set": {"PATH": path}}}

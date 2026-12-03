@@ -137,6 +137,27 @@ def test_a_gpu_session_puts_the_shim_first_on_codex_s_path(tmp_path):
     assert env["PATH"] == f"{session.bwrap_shim.parent}:/opt/x/bin:/usr/bin"
 
 
+def test_the_shim_is_first_on_the_agent_s_shell_path(tmp_path):
+    """Codex looks bwrap up on the PATH of the command's environment (shell_environment_policy),
+    not the app-server's: without the shim there, it is never run (seen with codex 0.169)."""
+    session = new_session(gpu_spec(tmp_path))
+
+    path = session.codex_toml()["shell_environment_policy"]["set"]["PATH"]
+
+    assert path.split(":")[0] == str(session.bwrap_shim.parent)
+    session.outer_sandbox = "blackhole"
+    assert session.agent_path() == f"{session.bwrap_shim.parent}:/usr/tce/bin:/usr/bin:/bin"
+
+
+def test_the_shim_stays_in_front_of_an_explicit_path(tmp_path):
+    extra = {"shell_environment_policy": {"set": {"PATH": "/opt/mine/bin:/usr/bin"}}}
+    session = new_session(gpu_spec(tmp_path, extra_config=extra))
+
+    path = session.codex_toml()["shell_environment_policy"]["set"]["PATH"]
+
+    assert path == f"{session.bwrap_shim.parent}:/opt/mine/bin:/usr/bin"
+
+
 def test_without_gpu_nothing_changes(tmp_path):
     session = new_session(gpu_spec(tmp_path, gpu=False))
     policy = yaml.safe_load(session.sandbox_config.read_text())
@@ -162,7 +183,7 @@ def test_a_changed_shim_refuses_to_resume(tmp_path):
     session.verify()  # unchanged: fine
 
     session.bwrap_shim.chmod(0o755)
-    session.bwrap_shim.write_text("#!/bin/sh\nexec /usr/bin/bwrap \"$@\"\n")
+    session.bwrap_shim.write_text('#!/bin/sh\nexec /usr/bin/bwrap "$@"\n')
 
     with pytest.raises(SessionChanged, match="bwrap"):
         session.verify()
