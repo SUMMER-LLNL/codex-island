@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from openai_codex import Sandbox
 from openai_codex.types import ReasoningEffort, SandboxMode
 
 from codex_island import sandbox
@@ -106,14 +105,13 @@ def test_spec_round_trips(tmp_path):
     data = json.loads(json.dumps(spec_to_json(spec)))
     assert spec_from_json(data) == spec
     assert (data["codex_sandbox"], data["effort"]) == (
-        None,
+        "workspace-write",
         "medium",
-    )  # auto is None; enums as codex spells them
+    )  # enums as codex spells them
     assert spec_from_json(data).effort is ReasoningEffort.medium  # and back to the SDK's enum
 
 
 def test_specs_saved_with_plain_strings_still_load(tmp_path):
-    """Sessions saved before the SDK's enums were used spelled auto as "auto"."""
     data = spec_to_json(
         SessionSpec(
             codex_bin=tmp_path / "codex",
@@ -122,15 +120,13 @@ def test_specs_saved_with_plain_strings_still_load(tmp_path):
             model="test-model",
         )
     )
-    data.update(codex_sandbox="auto", effort="high")
-    assert spec_from_json(data).codex_sandbox is None
-    data["codex_sandbox"] = "read-only"
+    data.update(codex_sandbox="read-only", effort="high")
     loaded = spec_from_json(data)
     assert (loaded.codex_sandbox, loaded.effort) == (SandboxMode.read_only, ReasoningEffort.high)
 
 
 async def test_resume_continues_the_thread_without_overrides(launch):
-    first = await launch(engine="blackhole")
+    first = await launch(engine="blackhole", codex_sandbox="danger-full-access")
     launch.calls.clear()
 
     resumed = load_session(launch.sessions, first.id)
@@ -141,7 +137,7 @@ async def test_resume_continues_the_thread_without_overrides(launch):
     ((_, kwargs),) = launch.calls
     assert kwargs["thread_id"] == thread.id == "thr_1"
     assert kwargs["cwd"] == str(first.workspace)
-    assert kwargs["sandbox"] == Sandbox.full_access  # the recorded mode, not a fresh choice
+    assert "sandbox" not in kwargs  # config.toml holds the mode
     # Only the PATH the engine adds, which config.toml (written before detection) cannot hold.
     assert kwargs["config"] == {"shell_environment_policy": {"set": {"PATH": "/usr/tce/bin:/usr/bin:/bin"}}}
     for override in ("model", "model_provider", "developer_instructions", "base_instructions"):
@@ -221,7 +217,7 @@ async def test_a_change_after_loading_is_caught_by_open(launch):
         await resumed.open(env=KEY)
 
 
-@pytest.mark.parametrize("codex_sandbox", ["auto", "workspace-write"])
+@pytest.mark.parametrize("codex_sandbox", ["read-only", "workspace-write"])
 @pytest.mark.parametrize("before, after", [("blackhole", None), (None, "blackhole")])
 async def test_a_different_outer_sandbox_refuses_the_resume(launch, codex_sandbox, before, after):
     first = await launch(engine=before, codex_sandbox=codex_sandbox)
@@ -334,7 +330,8 @@ def test_resume_allows_per_turn_options():
         sessions_dir=Path("s"),
         codex_bin=None,
         model=None,
-        codex_sandbox="auto",
+        codex_sandbox=SandboxMode.workspace_write,
+        dangerously_allow_unsandboxed=True,  # consent is per launch
         config=[],
     )
     assert _resume_conflicts(given) == []
@@ -370,3 +367,32 @@ def test_no_exit_hint_before_a_thread_exists(tmp_path):
     )  # never opened
 
     assert _resume_command(session, tmp_path) is None
+
+
+async def test_a_resume_asks_for_consent_again(tmp_path, monkeypatch):
+    """Consent to run unconfined is never recorded: every launch needs it anew."""
+    from codex_island.sandbox import UnsandboxedRefused
+
+    calls: list = []
+    monkeypatch.setattr(sandbox, "AsyncCodex", fake_codex(calls))
+    monkeypatch.setattr(sandbox, "outer_sandbox_engine", lambda codex: None)
+    codex_bin = tmp_path / "codex"
+    codex_bin.write_text("#!/bin/sh\n")
+    spec = SessionSpec(
+        codex_bin=codex_bin,
+        sessions_dir=tmp_path / "sessions",
+        api_key_env="CODEX_ISLAND_TEST_KEY",
+        codex_sandbox="danger-full-access",
+        base_url="https://my.base.url/v1",
+        model="test-model",
+    )
+    first = new_session(spec)
+    await first.open(env=KEY, allow_unsandboxed=True)
+    first.close_logs()
+    calls.clear()
+
+    resumed = load_session(tmp_path / "sessions", first.id)
+    with pytest.raises(UnsandboxedRefused):
+        await resumed.open(env=KEY)
+
+    assert [kind for kind, _ in calls] == ["close"]  # refused before the thread resumed

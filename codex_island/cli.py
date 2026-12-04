@@ -11,6 +11,7 @@ import getpass
 import inspect
 import io
 import json
+import logging
 import os
 import queue
 import shlex
@@ -35,11 +36,12 @@ from rich.text import Text
 from .history import InputHistory
 from .images import ImageError, image_label, inline_image, path_text, read_image, terminal_shows_images, thumbnail
 from .sandbox import (
-    AUTO,
     DEVELOPER_INSTRUCTIONS,
+    NO_GPU_WARNING,
     Session,
     SessionChanged,
     SessionSpec,
+    UnsandboxedRefused,
     deep_merge,
     load_session,
     new_session,
@@ -106,12 +108,28 @@ def main(
         Parameter(help="Use this sandbox-config.yaml verbatim instead of generating one"),
     ] = None,
     codex_sandbox: Annotated[
-        Literal["auto"] | SandboxMode,
+        SandboxMode,
         Parameter(
-            help="codex's own sandbox; auto picks danger-full-access inside an outer sandbox such as blackhole, "
-            "else workspace-write"
+            help="codex's own sandbox, also inside an outer sandbox such as blackhole. danger-full-access "
+            "with no outer sandbox asks for confirmation first"
         ),
-    ] = AUTO,
+    ] = SandboxMode.workspace_write,
+    dangerously_allow_unsandboxed: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Run danger-full-access without an outer sandbox and without asking: you accept that the "
+            "agent's commands run with your full user permissions",
+        ),
+    ] = False,
+    gpu: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Pass the GPUs the outer sandbox exposes into codex's own sandbox (workspace-write, the "
+            "default, or read-only) with a bwrap shim",
+        ),
+    ] = False,
     skill: Annotated[
         list[Path] | None,
         Parameter(
@@ -218,6 +236,7 @@ def main(
             mount_venv,
             sandbox_config,
             codex_sandbox,
+            gpu,
             skill,
             user_skills,
             project_skills,
@@ -243,8 +262,8 @@ def main(
                 f"(outer sandbox: {session.outer_sandbox or 'none'}); binary, sandbox policy and "
                 f"config.toml verified unchanged[/dim]"
             )
-        elif session.spec.codex_sandbox is None:
-            console.print("[dim]codex sandbox: auto (decided at launch)[/dim]")
+        else:
+            console.print(f"[dim]codex sandbox: {session.spec.codex_sandbox.value}[/dim]")
         console.print((session.codex_home / "config.toml").read_text(), markup=False)
         console.print(session.sandbox_config.read_text(), markup=False)
         return
@@ -265,10 +284,13 @@ def main(
                 markdown=not plain,
                 thumbnails=not json_
                 and (thumbnails == "on" or (thumbnails == "auto" and terminal_shows_images())),
+                allow_unsandboxed=dangerously_allow_unsandboxed,
             )
         )
     except SessionChanged as exc:
         resumable = False  # the same command would be refused again
+        raise SystemExit(str(exc)) from exc
+    except UnsandboxedRefused as exc:
         raise SystemExit(str(exc)) from exc
     finally:
         if rm:
@@ -285,6 +307,29 @@ def main(
                     highlight=False,
                     soft_wrap=True,
                 )  # one line, so it copies and pastes whole
+
+
+def _drop_logged(logger: logging.Logger, message: str) -> None:
+    """Filter ``message`` out of ``logger``'s records (once per logger, however often called)."""
+    if not any(getattr(f, "message", None) == message for f in logger.filters):
+        drop = logging.Filter()
+        drop.message = message  # type: ignore[attr-defined]
+        drop.filter = lambda record: record.getMessage() != message  # type: ignore[method-assign]
+        logger.addFilter(drop)
+
+
+def _confirm_unsandboxed(console: Console, warning: str) -> bool:
+    """Ask on the terminal whether to run unconfined; no terminal to ask on means no."""
+    if not sys.stdin.isatty():
+        console.print(Text("warning: ", style="bold red") + Text(warning), soft_wrap=True)
+        console.print("[dim]stdin is not a terminal, so nobody can confirm; refusing[/dim]")
+        return False
+    console.print(Text("warning: ", style="bold red") + Text(warning), soft_wrap=True)
+    try:
+        answer = console.input(Text("Run unsandboxed anyway? [y/N] ", style="bold"))
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
 
 
 #: --sessions-dir as main() defaults it; the resume hint leaves it out when unchanged.
@@ -321,6 +366,7 @@ _RESUME_OPTIONS = {
     "rm",
     "dry_run",
     "resume",
+    "dangerously_allow_unsandboxed",  # consent is given per launch, never recorded
 }
 
 
@@ -347,7 +393,8 @@ def _new_session(
     allow_ip: list[str],
     mount_venv: Path | None,
     sandbox_config: Path | None,
-    codex_sandbox: Literal["auto"] | SandboxMode,
+    codex_sandbox: SandboxMode,
+    gpu: bool,
     skill: list[Path],
     user_skills: bool,
     project_skills: bool,
@@ -371,7 +418,8 @@ def _new_session(
         user_skills=user_skills,
         project_skills=project_skills,
         mount_venv=mount_venv,
-        codex_sandbox=None if codex_sandbox == AUTO else codex_sandbox,
+        codex_sandbox=codex_sandbox,
+        gpu=gpu,
         extra_config=overrides,
         instructions=instructions.read_text() if instructions else DEVELOPER_INSTRUCTIONS,
         model=model or "",
@@ -386,7 +434,7 @@ def _new_session(
         return new_session(spec)
     except SkillError as exc:
         raise SystemExit(f"skill error: {exc}") from exc
-    except ValueError as exc:  # e.g. --allow-ip with --sandbox-config
+    except ValueError as exc:  # e.g. --allow-ip or --gpu with --sandbox-config
         raise SystemExit(str(exc)) from exc
 
 
@@ -404,6 +452,7 @@ async def _run(
     show_stderr: bool,
     markdown: bool = True,
     thumbnails: bool = False,
+    allow_unsandboxed: bool = False,
 ) -> None:
     resumed = session.resuming  # before open(), which makes every session "resuming" from then on
     recorder = Recorder(
@@ -422,10 +471,16 @@ async def _run(
     stderr_lines: queue.SimpleQueue[str] = queue.SimpleQueue()
     # Likewise notifications sent outside turns (MCP server start-up, ...); the session logs them.
     thread_events: queue.SimpleQueue[Notification] = queue.SimpleQueue()
+    # The CLI shows the no-GPU warning itself (below); keep the logged copy from doubling it.
+    _drop_logged(logging.getLogger("codex_island.sandbox"), NO_GPU_WARNING)
     codex, thread = await session.open(
         on_stderr=stderr_lines.put if show_stderr else None,
         on_notification=thread_events.put,
+        allow_unsandboxed=allow_unsandboxed,
+        confirm_unsandboxed=lambda warning: _confirm_unsandboxed(console, warning),
     )
+    if session.spec.gpu and not session.gpu_devices:  # shown here, with the transcript
+        console.print(Text("warning: ", style="bold red") + Text(NO_GPU_WARNING), soft_wrap=True)
     if splash:
         # Older app-servers send no serverInfo; the SDK then reconstructs it from the userAgent
         # string, leaving platform/terminal noise after the version number - keep the first token.
@@ -438,6 +493,8 @@ async def _run(
         body.append(f"thread:    {thread.id}{' (resumed)' if resumed else ''}\n", style="dim")
         outer = f" (inside {session.outer_sandbox})" if session.outer_sandbox else ""
         body.append(f"sandbox:   {_val(session.sandbox_mode)}{outer}", style="dim")
+        if session.spec.gpu:
+            body.append(f"\ngpus:      {', '.join(session.gpu_devices) or 'none visible'}", style="dim")
         console.print(Panel(body, expand=False, border_style="dim"))
     active: dict[str, Any] = {}
     loop = asyncio.get_running_loop()
