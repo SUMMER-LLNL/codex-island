@@ -90,10 +90,12 @@ mounts:
     - "rw:/.../sess_<id>/workspace"
     - "rw:/.../sess_<id>/home"
     - "tmpfs:/.../sess_<id>/tmp"
+    - "tmpfs:/.../sess_<id>/logs"
 ```
 
-The tmpfs is empty at every launch and lives in memory: scratch files never reach the session tree and do
-not survive a resume. Without the outer sandbox the yaml is not read, and `tmp/` is an ordinary directory.
+The tmpfs over `tmp/` is empty at every launch and lives in memory: scratch files never reach the session tree
+and do not survive a resume. (The `codex` wrapper bind-mounts its own state, `tmp/.codex`, over it, so that
+part is kept on disk.) Without the outer sandbox the yaml is not read, and `tmp/` is an ordinary directory.
 
 Each `--allow-ip` (`SessionSpec.allow_ips`) adds a host name or IP address to a
 `network.allow_ips` block:
@@ -107,8 +109,32 @@ network:
 
 Pass `--sandbox-config FILE` to use a hand-written yaml verbatim (not with `--allow-ip` or `--gpu`).
 
-The session root, `logs/` and the yaml itself are not mounted, so the agent cannot read the harness logs or
-rewrite its own policy.
+The session root is not mounted, so inside the sandbox it is an empty directory holding only the mount points
+above. Blackhole masks the yaml with `/dev/null` (it shows up as a character device, `1, 3`), so the policy can
+be neither read nor rewritten. `logs/` gets an empty tmpfs of its own: codex-island writes the logs from
+outside the sandbox, and the tmpfs keeps them hidden even when another mount contains the session.
+
+Two things keep this true:
+
+- The `codex` wrapper mounts its working directory read-write (`--add rw:$SANDBOX_WORKDIR`, by default
+  `$PWD`). The app-server runs in the session root, so codex-island sets `SANDBOX_WORKDIR` to the workspace;
+  otherwise the whole session root, logs and shim included, would be writable and `tmp/` no tmpfs.
+- A mount that contains the sessions directory, such as an editable install of a checkout holding
+  `.sessions/` (through `--mount-venv`) or an `--allow-read` of a parent directory, would show every other
+  session to the agent. codex-island then mounts an empty tmpfs over the sessions directory right after
+  that mount, and the session's own mounts after the tmpfs, so inside the sandbox the sessions directory holds
+  only this session's mount points:
+
+  ```yaml
+      - "ro:/home/me/codex-island"              # editable install of the checkout holding .sessions/
+      - "tmpfs:/home/me/codex-island/.sessions" # hides every session
+      - "rw:/home/me/codex-island/.sessions/sess_<id>/codex_home"
+      ...
+  ```
+
+  This relies on blackhole mounting in list order, a later mount covering an earlier one at or under its
+  path. A mount *inside* the sessions directory, such as `--allow-read` naming another session, is an explicit
+  request: it is mounted after the tmpfs, and codex-island warns that the agent can read it.
 
 Codex's own sandbox (bubblewrap on Linux, Seatbelt on macOS) is `workspace-write` by default, inside an outer
 sandbox or not. Pass `--codex-sandbox read-only` or `danger-full-access` for another mode. An outer sandbox is

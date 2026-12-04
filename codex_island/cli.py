@@ -37,6 +37,7 @@ from .history import InputHistory
 from .images import ImageError, image_label, inline_image, path_text, read_image, terminal_shows_images, thumbnail
 from .sandbox import (
     DEVELOPER_INSTRUCTIONS,
+    EXPOSED_WARNING,
     NO_GPU_WARNING,
     Session,
     SessionChanged,
@@ -253,6 +254,13 @@ def main(
         console.print(f"[bold]session[/bold] {session.id}  [dim]{session.root}[/dim]")
     if session.skills:
         console.print(f"[dim]skills: {', '.join(s.name for s in session.skills)}[/dim]")
+    exposed = session.exposed_by()
+    if exposed:
+        console.print(
+            Text("warning: ", style="bold red")
+            + Text(f"{EXPOSED_WARNING}: {', '.join(map(str, exposed))}; the agent can read them"),
+            soft_wrap=True,
+        )
     if dry_run:
         bin_ = session.spec.codex_bin
         console.print(f"[dim]would run: {bin_} app-server  (cwd {session.root}, CODEX_HOME {session.codex_home})[/dim]")
@@ -309,12 +317,12 @@ def main(
                 )  # one line, so it copies and pastes whole
 
 
-def _drop_logged(logger: logging.Logger, message: str) -> None:
-    """Filter ``message`` out of ``logger``'s records (once per logger, however often called)."""
-    if not any(getattr(f, "message", None) == message for f in logger.filters):
+def _drop_logged(logger: logging.Logger, prefix: str) -> None:
+    """Filter the records starting with ``prefix`` out of ``logger`` (once per logger and prefix)."""
+    if not any(getattr(f, "prefix", None) == prefix for f in logger.filters):
         drop = logging.Filter()
-        drop.message = message  # type: ignore[attr-defined]
-        drop.filter = lambda record: record.getMessage() != message  # type: ignore[method-assign]
+        drop.prefix = prefix  # type: ignore[attr-defined]
+        drop.filter = lambda record: not record.getMessage().startswith(prefix)  # type: ignore[method-assign]
         logger.addFilter(drop)
 
 
@@ -471,8 +479,9 @@ async def _run(
     stderr_lines: queue.SimpleQueue[str] = queue.SimpleQueue()
     # Likewise notifications sent outside turns (MCP server start-up, ...); the session logs them.
     thread_events: queue.SimpleQueue[Notification] = queue.SimpleQueue()
-    # The CLI shows the no-GPU warning itself (below); keep the logged copy from doubling it.
-    _drop_logged(logging.getLogger("codex_island.sandbox"), NO_GPU_WARNING)
+    # The CLI shows these warnings itself; keep the logged copies from doubling them.
+    for prefix in (NO_GPU_WARNING, EXPOSED_WARNING):
+        _drop_logged(logging.getLogger("codex_island.sandbox"), prefix)
     codex, thread = await session.open(
         on_stderr=stderr_lines.put if show_stderr else None,
         on_notification=thread_events.put,
