@@ -49,7 +49,7 @@ from .sandbox import (
     parse_override,
 )
 from .skills import SkillError
-from .turn import Turn, TurnTimeout, jsonable
+from .turn import ShellCommand, Turn, TurnTimeout, jsonable
 from .venv import venvs_read_roots
 
 app = App(name="codex-island", help="A multi-tenant harness for parallel, sandboxed Codex sessions.")
@@ -326,6 +326,13 @@ def _drop_logged(logger: logging.Logger, prefix: str) -> None:
         logger.addFilter(drop)
 
 
+#: Why a ``!`` line is not run: codex runs it outside its own sandbox, so only an outer one confines it.
+SHELL_REFUSED = (
+    "! commands run outside codex's own sandbox, so codex-island runs them only inside an outer sandbox "
+    "(such as blackhole), which confines the whole app-server; none was detected. Ask the agent instead."
+)
+
+
 def _confirm_unsandboxed(console: Console, warning: str) -> bool:
     """Ask on the terminal whether to run unconfined; no terminal to ask on means no."""
     if not sys.stdin.isatty():
@@ -537,6 +544,23 @@ async def _run(
 
     loop.add_signal_handler(signal.SIGINT, on_sigint)
 
+    async def shell(command: str) -> None:
+        """A ``!`` line: run ``command`` in the thread's shell, without the model."""
+        if session.outer_sandbox is None:
+            recorder.note(SHELL_REFUSED)
+            return
+        handle = ShellCommand(codex, thread.id, command, timeout=timeout)
+        active["turn"] = handle
+        try:
+            async for notification in handle.notifications():
+                recorder.emit(notification)
+                drain_background()
+        except Exception as error:  # a failed ! command must not end the session
+            recorder.note(f"! command failed: {error}")
+        finally:
+            active.pop("turn", None)
+            drain_background()
+
     async def turn(text: str, imgs: list[Path]) -> None:
         handle = Turn(thread, text, images=imgs, effort=effort, timeout=timeout)
         active["turn"] = handle
@@ -562,7 +586,7 @@ async def _run(
             keys = ", ↑/↓ recall earlier prompts" if history.enabled else ""
             console.print(
                 "[dim]interactive session: Ctrl-C interrupts a turn, /quit or Ctrl-D exits, "
-                f"/image PATH attaches{keys}[/dim]"
+                f"/image PATH attaches, !CMD runs a shell command{keys}[/dim]"
             )
             you = _prompt_text(console)
             while True:
@@ -576,6 +600,10 @@ async def _run(
                     break
                 if line.startswith("/image "):
                     pending += [Path(p).expanduser().resolve() for p in line.split()[1:]]
+                    continue
+                if line.startswith("!"):
+                    if line[1:].strip():
+                        await shell(line[1:].strip())
                     continue
                 if line:
                     await turn(line, pending)
