@@ -309,6 +309,19 @@ def test_resume_refuses_options_that_shape_the_session():
     ]
 
 
+def test_resume_without_options_has_no_conflicts(tmp_path, monkeypatch):
+    """Through the real CLI: absent list options reach main() as None and are recorded as []."""
+    from codex_island import cli
+
+    seen = {}
+    monkeypatch.setattr(cli, "_resume_conflicts", lambda given: seen.setdefault("c", _resume_conflicts(given)))
+    monkeypatch.setattr(cli, "load_session", lambda d, s: (_ for _ in ()).throw(FileNotFoundError("stop")))
+    with pytest.raises(SystemExit, match="stop"):
+        cli.app(["--resume", "sess_x", "--sessions-dir", str(tmp_path)])
+
+    assert seen["c"] == []
+
+
 def test_resume_refuses_new_network_hosts():
     """The allowlist is part of the sandbox, which a resume never changes."""
     given = dict(prompt="go", resume="last", allow_ip=["tunnel.example"])

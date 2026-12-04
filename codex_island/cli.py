@@ -381,10 +381,16 @@ _RESUME_OPTIONS = {
 def _resume_conflicts(given: dict[str, Any]) -> list[str]:
     """The flags in ``given`` (``main``'s arguments) that --resume refuses: set and not per turn."""
     defaults = inspect.signature(main).parameters
+
+    def is_set(name: str, value: Any) -> bool:
+        default = defaults[name].default
+        # main() turns an absent list option (default None) into [] before recording it
+        return value != default and not (default is None and value == [])
+
     return [
         f"--{name.rstrip('_').replace('_', '-')}"
         for name, value in given.items()
-        if name not in _RESUME_OPTIONS and value != defaults[name].default
+        if name not in _RESUME_OPTIONS and is_set(name, value)
     ]
 
 
