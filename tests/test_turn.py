@@ -154,6 +154,7 @@ async def test_steer_reaches_only_a_running_turn():
 
     assert thread.handle.steered == ["use a smaller basis set"]
 
+
 # ----------------------------------------------------------------------
 # ShellCommand: a "!" line, run by the real app-server (skipped without a codex binary)
 # ----------------------------------------------------------------------

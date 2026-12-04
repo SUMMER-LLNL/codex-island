@@ -59,10 +59,14 @@ def launch(tmp_path, monkeypatch):
     async def _launch(engine=None, **spec_kw):
         monkeypatch.setattr(sandbox, "outer_sandbox_engine", lambda codex: engine)
         spec = SessionSpec(
-            codex_bin=codex_bin,
-            sessions_dir=sessions,
-            api_key_env="CODEX_ISLAND_TEST_KEY",
-            **spec_kw,
+            **{
+                "codex_bin": codex_bin,
+                "sessions_dir": sessions,
+                "api_key_env": "CODEX_ISLAND_TEST_KEY",
+                "base_url": "https://my.base.url/v1",
+                "model": "test-model",
+            }
+            | spec_kw
         )
         session = new_session(spec)
         session.invocation = ["codex-island", "hello"]

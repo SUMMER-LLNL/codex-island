@@ -4,7 +4,7 @@ import io
 from typing import cast
 
 import pytest
-from notifications import TH, T, build, completed, item, n
+from notifications import TH, T, build, completed, item, n, turn
 from rich.console import Console
 
 from codex_island.cli import Recorder
@@ -85,7 +85,7 @@ def styles(tmp_path, notes):
 
 @pytest.mark.parametrize("status, style", [("completed", "green"), ("failed", "red"), ("interrupted", "red")])
 def test_the_turn_rule_is_green_only_when_the_turn_completed(tmp_path, status, style):
-    note = n("turn/completed", threadId=TH, turn={"id": T, "items": [], "status": status})
+    note = n("turn/completed", threadId=TH, turn=turn(status))
     assert styles(tmp_path, [note]) == [(f"turn {status}", style)]
 
 
@@ -272,6 +272,7 @@ def test_the_prompt_says_you_without_a_login_name(monkeypatch):
     monkeypatch.setattr(cli.getpass, "getuser", lambda: "\x1b\x07")
     assert cli._prompt_text(Console(no_color=True)) == "you> "
 
+
 # ----------------------------------------------------------------------
 # "!" lines in the interactive CLI
 # ----------------------------------------------------------------------
@@ -302,6 +303,7 @@ def test_a_shell_line_is_refused_without_an_outer_sandbox(tmp_path, monkeypatch,
     logs.mkdir()
     session = FakeSession(
         logs=logs,
+        workspace=tmp_path,
         outer_sandbox=None,
         resuming=False,
         thread_id=None,
@@ -317,4 +319,3 @@ def test_a_shell_line_is_refused_without_an_outer_sandbox(tmp_path, monkeypatch,
 
     assert started == []
     assert " ".join(cli.SHELL_REFUSED.split()) in " ".join((logs / "transcript.log").read_text().split())
-

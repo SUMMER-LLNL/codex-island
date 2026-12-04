@@ -290,8 +290,7 @@ def main(
                 splash=bool(verbose),
                 show_stderr=verbose == "stderr",
                 markdown=not plain,
-                thumbnails=not json_
-                and (thumbnails == "on" or (thumbnails == "auto" and terminal_shows_images())),
+                thumbnails=not json_ and (thumbnails == "on" or (thumbnails == "auto" and terminal_shows_images())),
                 allow_unsandboxed=dangerously_allow_unsandboxed,
             )
         )
@@ -958,9 +957,7 @@ class AnsiRenderer:
             width=width,
             legacy_windows=False,
         )
-        self._recorder = Recorder(
-            None, self._console, json_out=False, show_reasoning=show_reasoning, markdown=markdown
-        )
+        self._recorder = Recorder(None, self._console, json_out=False, show_reasoning=show_reasoning, markdown=markdown)
 
     @property
     def width(self) -> int:
