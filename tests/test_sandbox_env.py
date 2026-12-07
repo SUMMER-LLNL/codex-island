@@ -173,6 +173,28 @@ async def test_open_accepts_a_key_from_os_environ(session, monkeypatch):
 # ----------------------------------------------------------------------
 
 
+def test_the_plugin_sync_is_off_by_default(session):
+    """Codex's start-up plugin sync runs git against github.com; codex-island does not use plugins."""
+    assert session.codex_toml()["features"]["plugins"] is False
+
+
+def test_the_plugin_sync_can_be_turned_back_on(tmp_path):
+    created = new_session(
+        SessionSpec(
+            codex_bin=fake_codex_bin(tmp_path),
+            sessions_dir=tmp_path,
+            api_key_env="CODEX_ISLAND_TEST_KEY",
+            base_url="https://my.base.url/v1",
+            model="test-model",
+            extra_config={"features": {"plugins": True}},
+        )
+    )
+
+    features = created.codex_toml()["features"]
+    assert features["plugins"] is True and features["multi_agent"] is True  # merged, not replaced
+    created.destroy()
+
+
 def test_the_default_mode_is_workspace_write(session):
     assert session.spec.codex_sandbox is SandboxMode.workspace_write
     assert session.codex_toml()["sandbox_mode"] == "workspace-write"

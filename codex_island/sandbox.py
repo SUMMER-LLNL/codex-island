@@ -240,7 +240,13 @@ class Session:
             "check_for_update_on_startup": False,
             "analytics": {"enabled": False},
             "feedback": {"enabled": False},
-            "features": {"multi_agent": True, "memories": False},  # TODO: Figure out if we can enable memories
+            "features": {
+                "multi_agent": True,
+                "memories": False,  # TODO: Figure out if we can enable memories
+                # No start-up sync of Codex's curated plugins: codex-island does not use them.
+                # `-c features.plugins=true` turns it back on.
+                "plugins": False,
+            },
             "agents": {"max_concurrent_threads_per_session": s.max_subagents},
             "model_providers": {PROVIDER: provider},
             "projects": {str(self.workspace): {"trust_level": "trusted"}},
