@@ -7,12 +7,22 @@ T = "turn-1"
 TH = "thread-1"
 
 
+def turn(status, **fields):
+    """A turn payload. The app-server always sends ``itemsView``; without it the SDK's string default
+    ("full", not the enum) makes pydantic warn whenever the turn is serialized."""
+    return {"id": T, "items": [], "status": status, "itemsView": "notLoaded", **fields}
+
+
 def n(method, **payload):
     model = NOTIFICATION_MODELS[method]
     return Notification(method=method, payload=model.model_validate(payload))
 
 
 def item(kind, **fields):
+    if kind == "commandExecution":
+        # The app-server always sends ``source``; without it the SDK's string default ("agent", not
+        # the enum) makes pydantic warn whenever the item is serialized.
+        fields.setdefault("source", "agent")
     return {"type": kind, **fields}
 
 
@@ -26,7 +36,7 @@ def completed(it):
 
 def build():
     out = []
-    out.append(n("turn/started", threadId=TH, turn={"id": T, "items": [], "status": "inProgress"}))
+    out.append(n("turn/started", threadId=TH, turn=turn("inProgress")))
     # streamed reasoning, then its completion (must not repeat)
     out.append(
         n(
@@ -200,5 +210,5 @@ def build():
         )
     )
     out.append(n("error", threadId=TH, turnId=T, error={"message": "rate limited"}, willRetry=True))
-    out.append(n("turn/completed", threadId=TH, turn={"id": T, "items": [], "status": "completed"}))
+    out.append(n("turn/completed", threadId=TH, turn=turn("completed")))
     return out

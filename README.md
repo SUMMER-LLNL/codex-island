@@ -40,6 +40,7 @@ codex-island --codex-bin ... --allow-read ~/data               # extra read-only
 codex-island --codex-bin ... --allow-ip tools.example          # a host the outer sandbox may reach (repeatable)
 codex-island --codex-bin ... --gpu                            # GPUs inside codex's own sandbox
 codex-island --codex-bin ...                                  # interactive: Ctrl-C interrupts a turn, /quit exits
+                                                              # !CMD runs a shell command without the model
 codex-island --codex-bin ... --json "prompt" > events.jsonl    # raw notifications on stdout, like `codex exec --json`
 codex-island --codex-bin ... --plain "prompt"                  # agent messages as raw text, not formatted Markdown
 codex-island --codex-bin ... --thumbnails on "plot it"         # thumbnails of the agent's images (default: auto)
@@ -58,6 +59,19 @@ terminal, `--thumbnails off` never does; `transcript.log` lists the images witho
 Defaults match `~/.codex/config.toml`, override with flags: `--base-url`,
 `--api-key-env`, `--query-param k=v`, `-m/--model`, `--effort`. Anything else in `config.toml` can be set with
 `-c key=value` exactly like `codex -c` (TOML values), e.g. `-c 'mcp_servers.sim.command="sim-mcp"'`.
+
+### `!` shell commands
+
+In an interactive session, a line starting with `!` runs the rest as a shell command, without the model, as in
+Codex's own interface: `!ls -la ..`, `!nvidia-smi | head`. It runs in the workspace through the thread's
+shell (pipes, redirects and quoting work), with the agent's environment and PATH, and its output is rendered
+like the agent's commands. The command and its output join the thread's history, so the model sees them on
+the next turn. Ctrl-C interrupts it.
+
+Codex runs these outside its *own* sandbox (they are the user's), so codex-island runs them only inside an
+outer sandbox such as blackhole, which confines the whole app-server. Without one, a `!` line is refused
+with a note. Inside blackhole a `!` command reaches what the app-server does, as in `danger-full-access`:
+more than the agent's commands in `workspace-write`, but only what the policy above mounts.
 
 ## What an island looks like
 

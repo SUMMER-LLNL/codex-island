@@ -6,12 +6,11 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from notifications import n
 
 from codex_island import sandbox
 from codex_island.notifications import NotificationLog, watch_notifications
 from codex_island.sandbox import SessionSpec, new_session
-
-from notifications import n
 
 
 class GlobalQueue:

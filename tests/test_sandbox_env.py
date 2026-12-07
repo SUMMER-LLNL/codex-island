@@ -636,7 +636,14 @@ def test_auto_is_gone(tmp_path):
 )
 def test_an_unknown_value_is_refused_before_anything_is_written(tmp_path, field, value):
     with pytest.raises(ValueError, match=value):
-        SessionSpec(codex_bin=fake_codex_bin(tmp_path), sessions_dir=tmp_path, **{field: value})
+        SessionSpec(
+            codex_bin=fake_codex_bin(tmp_path),
+            sessions_dir=tmp_path,
+            base_url="https://my.base.url/v1",
+            api_key_env="API_KEY",
+            model="test-model",
+            **{field: value},
+        )
 
 
 def test_an_effort_the_sdk_does_not_list_passes_through(tmp_path):

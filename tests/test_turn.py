@@ -153,3 +153,63 @@ async def test_steer_reaches_only_a_running_turn():
     assert not await turn.steer("too late")  # finished
 
     assert thread.handle.steered == ["use a smaller basis set"]
+
+
+# ----------------------------------------------------------------------
+# ShellCommand: a "!" line, run by the real app-server (skipped without a codex binary)
+# ----------------------------------------------------------------------
+
+
+def _real_codex():
+    import os
+    from pathlib import Path
+
+    candidates = [os.environ.get("CODEX_ISLAND_TEST_CODEX")]
+    try:
+        from codex_cli_bin import bundled_codex_path
+
+        candidates.append(str(bundled_codex_path()))
+    except Exception:  # the SDK's binary package is optional
+        pass
+    return next((Path(c) for c in candidates if c and Path(c).is_file() and os.access(c, os.X_OK)), None)
+
+
+REAL_CODEX = _real_codex()
+
+
+@pytest.mark.skipif(REAL_CODEX is None, reason="no codex binary (set CODEX_ISLAND_TEST_CODEX)")
+@pytest.mark.asyncio
+async def test_a_shell_command_runs_in_the_thread_without_the_model(tmp_path):
+    """No model is called (the provider URL is unreachable): the command runs in the workspace,
+    shell syntax works, its output and exit code come back as one commandExecution item."""
+    from codex_island.sandbox import SessionSpec, new_session
+    from codex_island.turn import ShellCommand
+
+    session = new_session(
+        SessionSpec(
+            codex_bin=REAL_CODEX,
+            sessions_dir=tmp_path,
+            base_url="https://example.invalid/v1",
+            api_key_env="CODEX_ISLAND_TEST_KEY",
+            model="test-model",
+        )
+    )
+    codex, thread = await session.open(env={"CODEX_ISLAND_TEST_KEY": "unused"})
+    try:
+        results = []
+        for command in ("echo hi > out.txt && cat out.txt | tr a-z A-Z", "exit 3"):
+            methods, item = [], None
+            async for n in ShellCommand(codex, thread.id, command, timeout=60).notifications():
+                methods.append(n.method)
+                if n.method == "item/completed":
+                    item = n.payload.item.root
+            results.append((methods, item))
+    finally:
+        await codex.close()
+        session.close_logs()
+
+    (methods, ok), (_, failed) = results
+    assert methods[0] == "turn/started" and methods[-1] == "turn/completed"
+    assert ok.type == "commandExecution" and ok.exit_code == 0 and ok.aggregated_output == "HI\n"
+    assert (session.workspace / "out.txt").read_text() == "hi\n"  # ran in the workspace
+    assert failed.exit_code == 3

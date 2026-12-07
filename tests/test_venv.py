@@ -1,9 +1,18 @@
 """Venv mounts: what a sandbox must read to run a venv's python, editable installs included."""
 
+import subprocess
 import sys
 from pathlib import Path
 
-from codex_island.venv import editable_source_roots
+import pytest
+import yaml
+
+from codex_island.venv import (
+    editable_source_roots,
+    interpreter_read_roots,
+    venv_read_roots,
+    venvs_read_roots,
+)
 
 
 def site(venv: Path) -> Path:
@@ -77,13 +86,6 @@ def test_a_venv_without_editables_gives_nothing(tmp_path):
 # ----------------------------------------------------------------------
 # venv_read_roots / venvs_read_roots / `codex-island venv-mounts`: real venvs
 # ----------------------------------------------------------------------
-
-import subprocess
-
-import pytest
-import yaml
-
-from codex_island.venv import interpreter_read_roots, venv_read_roots, venvs_read_roots
 
 
 @pytest.fixture(scope="module")
