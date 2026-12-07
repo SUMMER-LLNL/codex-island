@@ -8,7 +8,7 @@ This is the entire isolation story. A session is a directory::
       workspace/            the agent's cwd; the only project folder it should write
         .agents/skills/     installed SKILL.md packages, discovered by codex by name + description
       home/  tmp/           HOME and TMPDIR for the agent's shell commands (tmp/ is a tmpfs mount)
-      logs/                 harness-owned event logs; the sandbox must not grant these
+      logs/                 harness-owned event logs; hidden from the sandbox by an empty tmpfs
       bwrap-shim/           only with gpu: the bwrap shim that passes GPUs into codex's sandbox
 
 The codex process is started with cwd=<root> so the binary finds ``sandbox-config.yaml``,
@@ -74,6 +74,10 @@ NO_GPU_WARNING = (
     "--gpu is set, but no GPU device (/dev/kfd, /dev/dri/renderD*, /dev/nvidia*) is visible: not on "
     "this node or allocation, or not exposed by the outer sandbox; the agent's commands will have no GPU"
 )
+
+
+#: Logged (and shown by the CLI) when a mount the session grants contains the sessions directory.
+EXPOSED_WARNING = "the outer sandbox mounts a directory inside the sessions directory"
 
 
 class UnsandboxedRefused(RuntimeError):
@@ -294,30 +298,61 @@ class Session:
         and ``network.allow_ips`` when the spec lists hosts.
 
         Only what is listed is visible. ``tmp/`` is a fresh tmpfs at every launch, so scratch
-        files never reach the session tree. The session root itself, ``logs/`` and this yaml are
-        deliberately absent, so the agent can neither read the harness logs nor rewrite its policy.
+        files never reach the session tree. The session root itself is not mounted, and blackhole
+        masks this yaml with /dev/null. ``logs/`` gets an empty tmpfs as well: codex-island writes
+        the logs from outside.
+
+        When a mount contains the sessions directory (an editable install's source tree under
+        ``mount_venv``, a broad ``read_roots`` entry; see ``containing_mounts``), an empty tmpfs is
+        mounted over the sessions directory right after it, and this session's own mounts after
+        that, so no other session is visible. Blackhole mounts in this order (a later mount covers
+        an earlier one at or under its path), which the order of the list relies on.
         """
         s = self.spec
+        sessions = s.sessions_dir.resolve()
         codex_dir = Path(os.path.realpath(s.codex_bin)).parent
         venv_ro = [self.venv_real, *self.venv_roots] if self.venv_real is not None else []
         shim = [self.bwrap_shim.parent] if s.gpu else []
-        ro = [codex_dir, *shim, *venv_ro, *(p.resolve() for p in s.read_roots)]
-        rw = [
-            self.codex_home,
-            self.workspace,
-            self.home,
-            *(p.resolve() for p in s.write_roots),
-        ]
-        policy: dict[str, Any] = {
-            "mounts": {
-                "paths": [f"ro:{p}" for p in dict.fromkeys(ro)]
-                + [f"rw:{p}" for p in dict.fromkeys(rw)]
-                + [f"tmpfs:{self.tmp}"]
-            }
-        }
+        ro = list(dict.fromkeys([codex_dir, *shim, *venv_ro, *(p.resolve() for p in s.read_roots)]))
+        rw = list(dict.fromkeys([self.codex_home, self.workspace, self.home, *(p.resolve() for p in s.write_roots)]))
+        # Everything outside the sessions directory first, then (if needed) the mask over it,
+        # then what lies inside it, so the mask covers the former and never the latter.
+        inside = lambda p: p.is_relative_to(sessions)  # noqa: E731
+        paths = [f"ro:{p}" for p in ro if not inside(p)] + [f"rw:{p}" for p in rw if not inside(p)]
+        if self.containing_mounts():
+            paths.append(f"tmpfs:{sessions}")
+        paths += [f"ro:{p}" for p in ro if inside(p)] + [f"rw:{p}" for p in rw if inside(p)]
+        policy: dict[str, Any] = {"mounts": {"paths": [*paths, f"tmpfs:{self.tmp}", f"tmpfs:{self.logs}"]}}
         if s.allow_ips:  # absent otherwise, so a session without hosts is unchanged
             policy["network"] = {"allow_ips": list(dict.fromkeys(s.allow_ips))}
         return policy
+
+    def _granted_roots(self) -> list[Path]:
+        """The mounts the generated policy grants besides the session's own directories."""
+        s = self.spec
+        venv_ro = [self.venv_real, *self.venv_roots] if self.venv_real is not None else []
+        roots = [Path(os.path.realpath(s.codex_bin)).parent, *venv_ro, *s.read_roots, *s.write_roots]
+        return list(dict.fromkeys(Path(p).resolve() for p in roots))
+
+    def containing_mounts(self) -> list[Path]:
+        """The granted mounts that contain the sessions directory. ``sandbox_yaml`` masks the
+        sessions directory with an empty tmpfs when there are any, so they show no session."""
+        sessions = self.spec.sessions_dir.resolve()
+        return [root for root in self._granted_roots() if sessions.is_relative_to(root)]
+
+    def exposed_by(self) -> list[Path]:
+        """The granted mounts inside the sessions directory but outside this session, such as an
+        ``read_roots`` entry naming another session: an explicit request the mask cannot undo, so
+        the sandbox sees what they hold. Empty for a verbatim ``sandbox_config_file``, whose
+        mounts codex-island does not know."""
+        if self.spec.sandbox_config_file:
+            return []
+        sessions = self.spec.sessions_dir.resolve()
+        return [
+            root
+            for root in self._granted_roots()
+            if root.is_relative_to(sessions) and root != sessions and not root.is_relative_to(self.root)
+        ]
 
     def developer_instructions(self) -> str:
         instructions = self.spec.instructions
@@ -334,6 +369,10 @@ class Session:
             "HOME": str(self.home),
             "TMPDIR": str(self.tmp),
             "RUST_LOG": "warn",
+            # Sandbox wrappers (codex-sandbox) mount their working directory read-write, by default
+            # $PWD: the session root here, which would expose logs/ and override every read-only
+            # or tmpfs mount under it. Point them at the workspace, already read-write.
+            "SANDBOX_WORKDIR": str(self.workspace),
         }
         if self.spec.gpu:  # also first on the app-server's own PATH, for codex versions that use it
             inherited = (env or {}).get("PATH") or os.environ.get("PATH") or ":".join(_SYSTEM_PATH)
@@ -416,6 +455,8 @@ class Session:
         ``config.toml``, so a resume under a new allocation gets that allocation's GPUs. A warning
         is logged when no GPU device is visible (``gpu_devices`` lists those found).
 
+        A warning is also logged when a mount lies inside another session (``exposed_by``).
+
         Call ``close_logs`` after closing codex.
         """
         if not (env or {}).get(self.spec.api_key_env) and not os.environ.get(self.spec.api_key_env):
@@ -424,6 +465,9 @@ class Session:
             self.verify()
         if self.spec.gpu:
             self._check_gpus(env)
+        exposed = self.exposed_by()
+        if exposed:
+            log.warning("%s: %s; the agent can read them", EXPOSED_WARNING, ", ".join(map(str, exposed)))
         codex = AsyncCodex(config=self.codex_config(env))
         await codex.__aenter__()
         # From here on, any failure must stop the app-server and close the log.

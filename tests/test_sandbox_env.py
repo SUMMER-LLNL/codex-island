@@ -43,7 +43,16 @@ def test_config_env_merges_caller_env_under_session_paths(session):
 
 
 def test_config_env_defaults_to_session_paths_only(session):
-    assert set(session.codex_config().env) == {"CODEX_HOME", "HOME", "TMPDIR", "RUST_LOG"}
+    assert set(session.codex_config().env) == {"CODEX_HOME", "HOME", "TMPDIR", "RUST_LOG", "SANDBOX_WORKDIR"}
+
+
+def test_the_wrapper_s_workdir_is_the_workspace_not_the_session_root(session):
+    """The codex wrapper mounts SANDBOX_WORKDIR (default $PWD, the session root) read-write, which
+    would expose logs/ and the shim and undo the tmp/ tmpfs; the workspace is read-write anyway."""
+    env = session.codex_config({"SANDBOX_WORKDIR": str(session.root)}).env
+
+    assert env["SANDBOX_WORKDIR"] == str(session.workspace)  # the session's value wins
+    assert session.codex_config().cwd == str(session.root)  # the app-server still starts in the root
 
 
 @pytest.mark.asyncio
@@ -354,10 +363,114 @@ def test_allow_ips_are_written_as_the_network_block(tmp_path):
     created.destroy()
 
 
+def test_logs_are_hidden_by_an_empty_tmpfs(session):
+    paths = sandbox_policy(session)["mounts"]["paths"]
+
+    assert f"tmpfs:{session.logs}" in paths
+    assert not any(p.endswith(str(session.logs)) and not p.startswith("tmpfs:") for p in paths)
+
+
+def spec_with(tmp_path, **kw):
+    (tmp_path / "bin").mkdir(exist_ok=True)  # the binary's directory is mounted: keep it apart
+    fields = dict(
+        codex_bin=fake_codex_bin(tmp_path / "bin"),
+        sessions_dir=tmp_path / "repo" / ".sessions",
+        base_url="https://my.base.url/v1",
+        api_key_env="API_KEY",
+        model="test-model",
+    )
+    return SessionSpec(**(fields | kw))
+
+
+def test_a_mount_containing_the_sessions_masks_them(tmp_path):
+    """An overlapping mount (an editable install of the checkout holding .sessions/) would show every
+    session: an empty tmpfs goes over the sessions directory after it, this session's mounts after that."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (tmp_path / "data").mkdir()
+    created = new_session(spec_with(tmp_path, read_roots=[repo, tmp_path / "data"]))
+    sessions = (repo / ".sessions").resolve()
+    paths = sandbox_policy(created)["mounts"]["paths"]
+
+    assert created.containing_mounts() == [repo.resolve()]
+    assert created.exposed_by() == []  # masked: nothing left to warn about
+    mask = paths.index(f"tmpfs:{sessions}")
+    assert paths.index(f"ro:{repo.resolve()}") < mask  # the mask covers the overlapping mount
+    for own in (created.codex_home, created.workspace, created.home):
+        assert paths.index(f"rw:{own}") > mask  # and never this session's own directories
+    assert paths.index(f"tmpfs:{created.tmp}") > mask and paths.index(f"tmpfs:{created.logs}") > mask
+
+
+def test_the_codex_binary_s_directory_counts_too(tmp_path):
+    """Sessions kept next to the codex binary are masked from its read-only mount."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    created = new_session(spec_with(tmp_path, codex_bin=fake_codex_bin(repo)))
+
+    assert created.containing_mounts() == [repo.resolve()]
+    assert f"tmpfs:{(repo / '.sessions').resolve()}" in sandbox_policy(created)["mounts"]["paths"]
+
+
+def test_separate_mounts_need_no_mask(tmp_path):
+    (tmp_path / "data").mkdir()
+    created = new_session(spec_with(tmp_path, read_roots=[tmp_path / "data"]))
+    sessions = (tmp_path / "repo" / ".sessions").resolve()
+
+    assert created.containing_mounts() == [] and created.exposed_by() == []
+    assert f"tmpfs:{sessions}" not in sandbox_policy(created)["mounts"]["paths"]
+
+
+def test_a_mount_inside_another_session_is_mounted_after_the_mask_and_reported(tmp_path):
+    """Naming another session explicitly is a request the mask must not undo: it is mounted after
+    the mask and reported."""
+    repo = tmp_path / "repo"
+    other = repo / ".sessions" / "sess_other"
+    other.mkdir(parents=True)
+    created = new_session(spec_with(tmp_path, read_roots=[repo, other]))
+    paths = sandbox_policy(created)["mounts"]["paths"]
+
+    assert created.exposed_by() == [other.resolve()]
+    assert paths.index(f"ro:{other.resolve()}") > paths.index(f"tmpfs:{(repo / '.sessions').resolve()}")
+
+
+def test_the_cli_masks_quietly_and_warns_about_another_session(tmp_path, monkeypatch, capsys):
+    from codex_island import cli
+
+    repo = tmp_path / "repo"
+    other = repo / ".sessions" / "sess_other"
+    other.mkdir(parents=True)
+    (tmp_path / "bin").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    def dry_run(*extra):
+        with pytest.raises(SystemExit) as exit_info:
+            cli.app(
+                [
+                    "--codex-bin",
+                    str(fake_codex_bin(tmp_path / "bin")),
+                    "--sessions-dir",
+                    str(repo / ".sessions"),
+                    "--allow-read",
+                    str(repo),
+                    *extra,
+                    "--dry-run",
+                ]
+            )
+        assert exit_info.value.code in (0, None)
+        return " ".join(capsys.readouterr().out.split())
+
+    import yaml
+
+    assert sandbox.EXPOSED_WARNING not in dry_run()
+    [config] = (repo / ".sessions").glob("sess_*/sandbox-config.yaml")
+    assert f"tmpfs:{(repo / '.sessions').resolve()}" in yaml.safe_load(config.read_text())["mounts"]["paths"]
+    assert sandbox.EXPOSED_WARNING in dry_run("--allow-read", str(other))
+
+
 def test_tmp_is_a_tmpfs_mount_not_a_writable_dir(session):
     paths = sandbox_policy(session)["mounts"]["paths"]
 
-    assert paths[-1] == f"tmpfs:{session.tmp}"
+    assert f"tmpfs:{session.tmp}" in paths
     assert f"rw:{session.tmp}" not in paths
     assert session.tmp.is_dir()  # the mount point, and TMPDIR outside the outer sandbox
 
