@@ -60,6 +60,9 @@ Defaults match `~/.codex/config.toml`, override with flags: `--base-url`,
 `--api-key-env`, `--query-param k=v`, `-m/--model`, `--effort`. Anything else in `config.toml` can be set with
 `-c key=value` exactly like `codex -c` (TOML values), e.g. `-c 'mcp_servers.sim.command="sim-mcp"'`.
 
+Codex's start-up sync of its curated plugins is off (`features.plugins = false`): codex-island does not use
+them. Turn it back on with `-c features.plugins=true`.
+
 ### `!` shell commands
 
 In an interactive session, a line starting with `!` runs the rest as a shell command, without the model, as in
