@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """outer_sandbox: detect a wrapper such as blackhole from the launched process's environment."""
 
 from types import SimpleNamespace

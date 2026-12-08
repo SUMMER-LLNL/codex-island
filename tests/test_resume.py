@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """Resuming a session: same thread, same binary, same sandbox, config.toml untouched."""
 
 import json

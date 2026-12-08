@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """Skills: user-provided or bundled ``SKILL.md`` packages installed per session.
 
 Codex discovers ``<workspace>/.agents/skills/<name>/SKILL.md`` and offers

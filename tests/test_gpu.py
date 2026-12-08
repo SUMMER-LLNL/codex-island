@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """gpu=True: the bwrap shim, its mount, the agent's PATH and GPU variables, the start-up check, resume
 checks, and an integration test against a real codex sandbox."""
 

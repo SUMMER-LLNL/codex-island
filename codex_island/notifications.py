@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """Hand the notifications codex sends outside any turn to a callback.
 
 Codex reports some events per thread or per process rather than per turn, e.g. each MCP

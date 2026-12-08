@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """Detect whether codex runs inside an outer sandbox such as blackhole.
 
 Sandbox wrappers export ``SANDBOX_ENGINE`` (e.g. ``blackhole``) and then exec the engine, so the
