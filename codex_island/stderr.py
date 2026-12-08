@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """Hand each line the codex app-server writes to stderr to a callback.
 
 The SDK reads the app-server's stderr on a background thread into a private

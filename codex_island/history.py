@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """Prompt history for the interactive CLI.
 
 Up/Down recall earlier prompts and Ctrl-R searches them through Python's ``readline``.

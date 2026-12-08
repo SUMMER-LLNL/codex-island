@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """GPU device passthrough for codex's own (bubblewrap) sandbox.
 
 Codex's ``workspace-write`` and ``read-only`` sandboxes on Linux run each command under

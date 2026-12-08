@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """Read roots for a read-only mounted venv.
 
 A venv is not self-contained: ``<venv>/bin/python`` is usually a symlink chain out to the

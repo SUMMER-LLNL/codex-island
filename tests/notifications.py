@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """A realistic notification stream, built from wire-format JSON through the SDK's own models."""
 
 from openai_codex.generated.notification_registry import NOTIFICATION_MODELS

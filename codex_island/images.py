@@ -1,3 +1,7 @@
+# Copyright (c) 2026, Lawrence Livermore National Security, LLC.
+# Produced at the Lawrence Livermore National Laboratory.
+# SPDX-License-Identifier: Apache-2.0
+
 """Images the agent views or generates: read them, and show them inline in a terminal.
 
 Terminals that speak iTerm2's inline image protocol (iTerm2, WezTerm, and xterm.js with its
